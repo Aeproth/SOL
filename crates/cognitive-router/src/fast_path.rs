@@ -38,6 +38,10 @@ pub enum InstantCommand {
     StopSpeaking,
     ShutdownSol,
     MeetingControl { start: bool },
+    TogglePtt { enable: bool },
+    ShortcutRecord { start: bool },
+    SaveShortcut { name: String },
+    LaunchSteamGame { game: String },
 }
 
 /// UTF-8-safe case-insensitive span search returning exact char-boundary `(start, end)` byte offsets in `haystack`.
@@ -461,6 +465,74 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         }
     }
 
+    // Push-to-Talk (`Ctrl+Space`) instant toggle (<1 ms, word-bounded so "don't use push to talk" never enables!)
+    if !is_question && word_count <= 9 && (low.contains("push to talk") || low.contains("push-to-talk") || low.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ptt")) {
+        let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+        let has_word = |t: &str| words.contains(&t);
+        if low.contains("stäng av")
+            || low.contains("avaktivera")
+            || low.contains("turn off")
+            || has_word("disable")
+            || has_word("off")
+            || has_word("av")
+            || has_word("don't")
+            || has_word("inte")
+        {
+            return Some(InstantCommand::TogglePtt { enable: false });
+        }
+        if low.contains("slå på")
+            || low.contains("sätt på")
+            || low.contains("turn on")
+            || has_word("aktivera")
+            || has_word("enable")
+            || has_word("on")
+            || has_word("på")
+        {
+            return Some(InstantCommand::TogglePtt { enable: true });
+        }
+    }
+
+    // Teachable Shortcuts / Demonstration Recorder ("Börja spela in snabbkommando" / "Spara detta som ett snabbkommando <namn>")
+    if !is_question {
+        if word_count <= 9
+            && (low.contains("avbryt inspelning av snabbkommando")
+                || low.contains("sluta spela in snabbkommando")
+                || low.contains("cancel shortcut recording")
+                || low.contains("stop recording shortcut"))
+        {
+            return Some(InstantCommand::ShortcutRecord { start: false });
+        }
+        if word_count <= 9
+            && (low.contains("börja spela in snabbkommando")
+                || low.contains("spela in snabbkommando")
+                || low.contains("titta hur jag gör")
+                || low.contains("lär dig hur jag öppnar")
+                || low.contains("start recording shortcut")
+                || low.contains("record shortcut"))
+        {
+            return Some(InstantCommand::ShortcutRecord { start: true });
+        }
+        for pat in [
+            "spara detta som ett snabbkommando",
+            "spara det som ett snabbkommando",
+            "spara som snabbkommando",
+            "save this as a shortcut",
+            "save as shortcut",
+        ] {
+            if let Some((_, end)) = find_ci_span(trimmed, pat) {
+                let name = trimmed[end..]
+                    .trim()
+                    .trim_start_matches([':', '-', ' '])
+                    .trim_end_matches(['.', '!', '?'])
+                    .trim()
+                    .to_string();
+                return Some(InstantCommand::SaveShortcut {
+                    name: if name.is_empty() { "Mitt snabbkommando".into() } else { name },
+                });
+            }
+        }
+    }
+
     // Explicit Self-Shutdown (<1 ms, guarded against questions like "hur stänger man av Sol?")
     if !is_question
         && word_count <= 10
@@ -541,6 +613,8 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
     if !is_question && word_count <= 7 && (low.contains("öppna ") || low.contains("starta ") || low.contains("open ")) && !is_multi_step {
         let sites: &[(&[&str], &str, &str)] = &[
             (&["youtube"], "YouTube", "https://www.youtube.com"),
+            (&["gmail", "mailen", "min mail"], "Gmail", "https://mail.google.com/mail/u/0/#inbox"),
+            (&["kalender", "calendar"], "Google Calendar", "https://calendar.google.com/calendar/u/0/r/agenda"),
             (&["google"], "Google", "https://www.google.com"),
             (&["twitch"], "Twitch", "https://www.twitch.tv"),
             (&["github"], "GitHub", "https://github.com"),
@@ -554,6 +628,9 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
             }
         }
         let apps: &[(&[&str], &str, &str)] = &[
+            (&["vscode", "vs code"], "VS Code", "code"),
+            (&["claude", "cloude"], "Claude", "claude"),
+            (&["antigravity", "agy"], "Antigravity", "antigravity"),
             (&["notepad", "anteckningar"], "Notepad", "notepad.exe"),
             (&["kalkylator", "miniräknare", "calculator"], "Kalkylatorn", "calc.exe"),
             (&["chrome", "webbläsare"], "Chrome", "chrome.exe"),
@@ -568,6 +645,38 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
                     exe: exe.into(),
                 });
             }
+        }
+        // Word-bounded Steam game aliases (never hijacks "open vscode" -> Call of Duty or "open my repo" -> R.E.P.O.!)
+        let norm_words: String = low
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect();
+        let norm_padded = format!(" {} ", norm_words.split_whitespace().collect::<Vec<_>>().join(" "));
+        let steam_aliases: &[(&[&str], &str)] = &[
+            (&[" counter strike ", " cs2 ", " csgo ", " cs "], "Counter-Strike 2"),
+            (&[" baldur ", " baldurs gate ", " bg3 "], "Baldur's Gate 3"),
+            (&[" rainbow six ", " siege ", " r6 "], "Tom Clancy's Rainbow Six Siege"),
+            (&[" marvel rivals "], "Marvel Rivals"),
+            (&[" the finals "], "THE FINALS"),
+            (&[" battlefield 6 ", " bf6 "], "Battlefield 6"),
+            (&[" call of duty ", " cod ", " warzone "], "Call of Duty"),
+            (&[" r e p o "], "R.E.P.O."),
+            (&[" splitgate "], "SPLITGATE"),
+            (&[" it takes two "], "It Takes Two"),
+            (&[" unturned "], "Unturned"),
+        ];
+        for &(keys, game_name) in steam_aliases {
+            if keys.iter().any(|k| norm_padded.contains(k)) {
+                return Some(InstantCommand::LaunchSteamGame {
+                    game: game_name.into(),
+                });
+            }
+        }
+        if norm_padded.contains(" steam ") {
+            return Some(InstantCommand::LaunchApp {
+                app_name: "Steam".into(),
+                exe: "steam".into(),
+            });
         }
     }
 
@@ -692,5 +801,28 @@ mod tests {
             match_instant_command("Turn off the desk lamp"),
             Some(InstantCommand::WizLights { target, on: false, .. }) if target == "desk_lamp"
         ));
+        // Steam & PTT & Shortcut word-boundary safety: NEVER hijack VS Code, repos, or negative PTT!
+        assert!(matches!(
+            match_instant_command("open vscode"),
+            Some(InstantCommand::LaunchApp { exe, .. }) if exe == "code"
+        ));
+        assert_eq!(match_instant_command("open my repo"), None);
+        assert_eq!(match_instant_command("open teamspeak"), None);
+        assert_eq!(
+            match_instant_command("Starta CS."),
+            Some(InstantCommand::LaunchSteamGame { game: "Counter-Strike 2".into() })
+        );
+        assert_eq!(
+            match_instant_command("don't use push to talk"),
+            Some(InstantCommand::TogglePtt { enable: false })
+        );
+        assert_eq!(
+            match_instant_command("push to talk på"),
+            Some(InstantCommand::TogglePtt { enable: true })
+        );
+        assert_eq!(
+            match_instant_command("avbryt inspelning av snabbkommando"),
+            Some(InstantCommand::ShortcutRecord { start: false })
+        );
     }
 }

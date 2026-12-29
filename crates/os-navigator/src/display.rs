@@ -399,6 +399,213 @@ pub fn open_url_in_chrome(raw_url: &str) -> Result<String> {
     anyhow::bail!("Kunde inte starta Google Chrome för '{url}'")
 }
 
+/// Steam installed game metadata parsed directly from `libraryfolders.vdf` + `appmanifest_*.acf` (<3 ms!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteamGame {
+    pub appid: String,
+    pub name: String,
+    pub library_path: String,
+}
+
+fn extract_vdf_value(line: &str, key: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut in_q = false;
+    let mut cur = String::new();
+    let mut esc = false;
+    for ch in line.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && in_q {
+            esc = true;
+            continue;
+        }
+        if ch == '"' {
+            if in_q {
+                parts.push(std::mem::take(&mut cur));
+                in_q = false;
+            } else {
+                in_q = true;
+            }
+        } else if in_q {
+            cur.push(ch);
+        }
+    }
+    if parts.len() >= 2 && parts[0].eq_ignore_ascii_case(key) {
+        Some(parts[1].clone())
+    } else {
+        None
+    }
+}
+
+/// Scans all local Steam library folders (`libraryfolders.vdf` + `appmanifest_*.acf`) in <3 ms.
+pub fn discover_steam_games() -> Vec<SteamGame> {
+    let mut lib_roots: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Steam"),
+        std::path::PathBuf::from(r"C:\Program Files\Steam"),
+    ];
+    if let Ok(custom_steam) = std::env::var("STEAM_PATH")
+        && !custom_steam.trim().is_empty()
+    {
+        lib_roots.push(std::path::PathBuf::from(custom_steam.trim()));
+    }
+    let vdf_candidates: Vec<std::path::PathBuf> = lib_roots
+        .iter()
+        .map(|r| r.join("steamapps").join("libraryfolders.vdf"))
+        .collect();
+    for vdf_path in vdf_candidates {
+        if let Ok(txt) = std::fs::read_to_string(&vdf_path) {
+            for line in txt.lines() {
+                if let Some(p) = extract_vdf_value(line, "path") {
+                    let pb = std::path::PathBuf::from(p);
+                    if !lib_roots.iter().any(|x| x == &pb) {
+                        lib_roots.push(pb);
+                    }
+                }
+            }
+        }
+    }
+    let mut games = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in lib_roots {
+        let apps_dir = root.join("steamapps");
+        let Ok(rd) = std::fs::read_dir(&apps_dir) else { continue };
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(entry.path()) else { continue };
+            let mut appid = String::new();
+            let mut name = String::new();
+            for line in raw.lines() {
+                if appid.is_empty()
+                    && let Some(v) = extract_vdf_value(line, "appid")
+                {
+                    appid = v;
+                } else if name.is_empty()
+                    && let Some(v) = extract_vdf_value(line, "name")
+                {
+                    name = v;
+                }
+                if !appid.is_empty() && !name.is_empty() {
+                    break;
+                }
+            }
+            if !appid.is_empty()
+                && !name.is_empty()
+                && appid != "228980"
+                && seen.insert(appid.clone())
+            {
+                games.push(SteamGame {
+                    appid,
+                    name,
+                    library_path: root.to_string_lossy().to_string(),
+                });
+            }
+        }
+    }
+    games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    games
+}
+
+fn match_steam_game_in_list<'a>(query: &str, games: &'a [SteamGame]) -> Option<&'a SteamGame> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    // Common gamer shorthand aliases -> canonical name fragment
+    let canonical = match q.as_str() {
+        "cs" | "cs2" | "csgo" | "cs:go" | "counter strike" | "counter-strike" | "counter strike 2" => "counter-strike 2",
+        "bg3" | "baldurs gate" | "baldur's gate" => "baldur's gate 3",
+        "r6" | "siege" | "rainbow six" => "rainbow six siege",
+        "cod" | "call of duty" | "warzone" => "call of duty",
+        "bf6" | "battlefield" | "battlefield 6" => "battlefield",
+        "rivals" | "marvel rivals" => "marvel rivals",
+        "repo" | "r.e.p.o" | "r.e.p.o." => "r.e.p.o.",
+        "finals" | "the finals" => "the finals",
+        "battlefront" | "battlefront 2" | "swbf2" => "battlefront",
+        "splitgate" => "splitgate",
+        _ => q.as_str(),
+    };
+    // 1. Exact AppID or exact name match
+    if let Some(g) = games.iter().find(|g| g.appid == canonical || g.name.to_lowercase() == canonical) {
+        return Some(g);
+    }
+    // 2. Word-bounded substring match (requires len >= 4 so `"ea"`, `"the"`, `"it"`, `"in"` NEVER hijack into Steam games!)
+    let wants_test = canonical.contains("test");
+    if canonical.len() >= 4
+        && let Some(g) = games
+            .iter()
+            .filter(|g| {
+                let nl = g.name.to_lowercase();
+                if !wants_test && nl.contains("test server") {
+                    return false;
+                }
+                let nl_words: String = nl.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+                let nl_pad = format!(" {} ", nl_words.split_whitespace().collect::<Vec<_>>().join(" "));
+                let c_words: String = canonical.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+                let c_pad = format!(" {} ", c_words.split_whitespace().collect::<Vec<_>>().join(" "));
+                nl_pad.contains(&c_pad)
+            })
+            .min_by_key(|g| g.name.len())
+    {
+        return Some(g);
+    }
+    // 3. Whole-word token overlap scoring (ignores stop-words and prevents `"ea app"` -> `"PEAK"` false matches!)
+    const STOP: &[&str] = &["the", "of", "and", "in", "to", "for", "app", "my", "open", "start", "launch", "play"];
+    let q_tokens: Vec<&str> = canonical
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2 && !STOP.contains(t))
+        .collect();
+    if q_tokens.is_empty() || !q_tokens.iter().any(|t| t.len() >= 3) {
+        return None;
+    }
+    let min_needed = q_tokens.len().div_ceil(2);
+    games
+        .iter()
+        .filter_map(|g| {
+            let nl = g.name.to_lowercase();
+            if !wants_test && nl.contains("test server") {
+                return None;
+            }
+            let title_words: Vec<&str> = nl.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+            let hits = q_tokens.iter().filter(|t| title_words.iter().any(|w| w == *t)).count();
+            if hits >= min_needed {
+                Some((hits, g))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(hits, _)| *hits)
+        .map(|(_, g)| g)
+}
+
+/// Matches a game query against installed Steam games using the strict word-bounded matcher.
+pub fn match_steam_game_for_query(query: &str) -> Option<SteamGame> {
+    let games = discover_steam_games();
+    match_steam_game_in_list(query, &games).cloned()
+}
+
+/// Launches an installed Steam game deterministically via `steam://rungameid/<appid>` (<20 ms!).
+pub fn launch_steam_game(query: &str) -> Result<String> {
+    let games = discover_steam_games();
+    let Some(game) = match_steam_game_in_list(query, &games) else {
+        let sample: Vec<String> = games.iter().take(10).map(|g| g.name.clone()).collect();
+        anyhow::bail!(
+            "Hittade inget installerat Steam-spel för '{}'. Installerade spel ({}): {}",
+            query.trim(),
+            games.len(),
+            sample.join(", ")
+        );
+    };
+    let uri = format!("steam://rungameid/{}", game.appid);
+    shell_open_safe(&uri)?;
+    Ok(format!("Startade Steam-spelet '{}' (AppID {}) via {}", game.name, game.appid, uri))
+}
+
 /// Launch ANY Windows application safely via direct `Command::new` or Win32 `ShellExecuteW` (ZERO `cmd.exe`!) and wait until focused
 pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
     let clean = app_query.trim();
@@ -413,31 +620,59 @@ pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
         anyhow::bail!("Ogiltiga tecken i programnamn blockerade: '{clean}'");
     }
     let low = clean.to_lowercase();
-    let (exe, title_hints, proc_hints): (&str, &[&str], &[&str]) = if low.contains("kalkylator") || low.contains("miniräknare") || low.contains("calc") {
-        ("calc.exe", &["kalkylator", "calculator"], &["calculatorapp.exe", "calc.exe", "applicationframehost.exe"])
-    } else if low.contains("notepad") || low.contains("anteckningar") {
-        ("notepad.exe", &["anteckningar", "notepad"], &["notepad.exe"])
-    } else if low.contains("paint") {
-        ("mspaint.exe", &["paint"], &["mspaint.exe"])
-    } else if low.contains("chrome") {
-        ("chrome.exe", &["chrome"], &["chrome.exe"])
-    } else if low.contains("edge") {
-        ("msedge.exe", &["edge"], &["msedge.exe"])
-    } else if low.contains("utforskaren") || low.contains("explorer") {
-        ("explorer.exe", &["utforskaren", "explorer"], &["explorer.exe"])
-    } else if low.contains("terminal") || low.contains("powershell") {
-        ("wt.exe", &["terminal", "powershell"], &["windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe"])
-    } else if low.contains("spotify") {
-        ("spotify.exe", &["spotify"], &["spotify.exe"])
-    } else if low.contains("discord") {
-        ("discord", &["discord"], &["discord.exe"])
-    } else if low.contains("vscode") || low.contains("vs code") || low == "code" {
-        ("code", &["visual studio code"], &["code.exe"])
-    } else if low.contains("dbeaver") {
-        ("dbeaver", &["dbeaver"], &["dbeaver.exe"])
-    } else {
-        (clean, &[], &[])
-    };
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+
+    // Direct DeskDive-style launch for installed Claude Desktop, Antigravity IDE, Discord Desktop, and Steam
+    let (custom_bin, custom_args, title_hints, proc_hints): (String, Vec<String>, &[&str], &[&str]) =
+        if low.contains("kalkylator") || low.contains("miniräknare") || low.contains("calc") {
+            ("calc.exe".into(), vec![], &["kalkylator", "calculator"], &["calculatorapp.exe", "calc.exe", "applicationframehost.exe"])
+        } else if low.contains("notepad") || low.contains("anteckningar") {
+            ("notepad.exe".into(), vec![], &["anteckningar", "notepad"], &["notepad.exe"])
+        } else if low.contains("paint") {
+            ("mspaint.exe".into(), vec![], &["paint"], &["mspaint.exe"])
+        } else if low.contains("chrome") {
+            ("chrome.exe".into(), vec![], &["chrome"], &["chrome.exe"])
+        } else if low.contains("edge") {
+            ("msedge.exe".into(), vec![], &["edge"], &["msedge.exe"])
+        } else if low.contains("utforskaren") || low.contains("explorer") {
+            ("explorer.exe".into(), vec![], &["utforskaren", "explorer"], &["explorer.exe"])
+        } else if low.contains("terminal") || low.contains("powershell") {
+            ("wt.exe".into(), vec![], &["terminal", "powershell"], &["windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe"])
+        } else if low.contains("spotify") {
+            ("spotify.exe".into(), vec![], &["spotify"], &["spotify.exe"])
+        } else if low.contains("discord") {
+            let upd = format!(r"{local_app}\Discord\Update.exe");
+            if std::path::Path::new(&upd).is_file() {
+                (upd, vec!["--processStart".into(), "Discord.exe".into()], &["discord"], &["discord.exe"])
+            } else {
+                ("discord".into(), vec![], &["discord"], &["discord.exe"])
+            }
+        } else if low.contains("antigravity") || low == "agy" {
+            let agy = format!(r"{local_app}\Programs\antigravity\Antigravity.exe");
+            let bin = if std::path::Path::new(&agy).is_file() { agy } else { "antigravity".into() };
+            (bin, vec![], &["antigravity"], &["antigravity.exe"])
+        } else if low.contains("claude") || low.contains("cloude") {
+            let cexe = format!(r"{local_app}\Microsoft\WindowsApps\claude-desktop.exe");
+            if std::path::Path::new(&cexe).is_file() {
+                (cexe, vec![], &["claude"], &["claude.exe", "claude-desktop.exe"])
+            } else {
+                ("explorer.exe".into(), vec![r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude".into()], &["claude"], &["claude.exe", "claude-desktop.exe"])
+            }
+        } else if low == "steam" {
+            let st = r"C:\Program Files (x86)\Steam\steam.exe";
+            let bin = if std::path::Path::new(st).is_file() { st.into() } else { "steam.exe".into() };
+            (bin, vec![], &["steam"], &["steam.exe", "steamwebhelper.exe"])
+        } else if low.contains("vscode") || low.contains("vs code") || low == "code" {
+            ("code".into(), vec![], &["visual studio code"], &["code.exe"])
+        } else if low.contains("dbeaver") {
+            ("dbeaver".into(), vec![], &["dbeaver"], &["dbeaver.exe"])
+        } else {
+            // Check if query matches an installed Steam game automatically!
+            if let Ok(launched) = launch_steam_game(clean) {
+                return Ok(launched);
+            }
+            (clean.to_string(), vec![], &[], &[])
+        };
 
     let is_notepad_req = low.contains("notepad") || low.contains("anteckningar");
 
@@ -451,7 +686,12 @@ pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
             } else {
                 let proc_ok = process_image_basename(w.pid)
                     .is_some_and(|img| proc_hints.iter().any(|p| img == *p));
-                proc_ok && title_hints.iter().any(|hint| wl.contains(hint))
+                let title_ok = title_hints.iter().any(|hint| wl.contains(hint));
+                if proc_hints.is_empty() {
+                    title_ok
+                } else {
+                    proc_ok && title_ok
+                }
             };
             if matched {
                 let _ = force_foreground_window(h);
@@ -462,18 +702,30 @@ pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
     }
 
     // Launch cleanly via direct exe or Win32 ShellExecuteW (NEVER `cmd /C start` — zero shell injection!)
-    if std::process::Command::new(exe).spawn().is_err() {
-        shell_open_safe(exe)?;
+    let mut cmd = std::process::Command::new(&custom_bin);
+    if !custom_args.is_empty() {
+        cmd.args(&custom_args);
+    }
+    if cmd.spawn().is_err() {
+        shell_open_safe(&custom_bin)?;
     }
 
-    // Wait up to 2.2s for the launched window to appear and come to foreground, then 400ms UI settle!
+    // Wait up to 2.2s for the launched window to appear and come to foreground (matching `proc_hints` too so Chrome tabs never fool Claude/Antigravity!), then 400ms UI settle!
     let t0 = std::time::Instant::now();
     while t0.elapsed() < std::time::Duration::from_millis(2200) {
         std::thread::sleep(std::time::Duration::from_millis(120));
         let fg = active_window_context();
         let fg_low = fg.title.to_lowercase();
-        if (!title_hints.is_empty() && title_hints.iter().any(|h| fg_low.contains(h)))
-            || (!low.is_empty() && fg_low.contains(&low))
+        let fg_proc_ok = if proc_hints.is_empty() {
+            true
+        } else {
+            let mut fg_pid = 0u32;
+            unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg_pid)) };
+            process_image_basename(fg_pid).is_some_and(|img| proc_hints.iter().any(|p| img == *p))
+        };
+        if fg_proc_ok
+            && ((!title_hints.is_empty() && title_hints.iter().any(|h| fg_low.contains(h)))
+                || (title_hints.is_empty() && !low.is_empty() && fg_low.contains(&low)))
         {
             std::thread::sleep(std::time::Duration::from_millis(400));
             return Ok(format!("Öppnade och fokuserade '{}'", fg.title));
@@ -481,8 +733,14 @@ pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
         // If window exists in visible list, force-focus it explicitly (bypasses Win32 LockSetForegroundWindow!)
         for w in enumerate_visible_windows() {
             let wl = w.title.to_lowercase();
-            if (!title_hints.is_empty() && title_hints.iter().any(|h| wl.contains(h)))
-                || (!low.is_empty() && wl.contains(&low))
+            let w_proc_ok = if proc_hints.is_empty() {
+                true
+            } else {
+                process_image_basename(w.pid).is_some_and(|img| proc_hints.iter().any(|p| img == *p))
+            };
+            if w_proc_ok
+                && ((!title_hints.is_empty() && title_hints.iter().any(|h| wl.contains(h)))
+                    || (title_hints.is_empty() && !low.is_empty() && wl.contains(&low)))
             {
                 let h = HWND(w.hwnd as *mut core::ffi::c_void);
                 let _ = force_foreground_window(h);
@@ -1017,9 +1275,453 @@ pub fn capture_primary_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32,
     Ok((jpeg, w, h, ms))
 }
 
+/// Fast 64-bit FNV-1a stride hash for DeskDive/Skydive frame-change detection (skips unchanged frames!).
+pub fn compute_frame_hash_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (bytes.len() / 2048).max(1);
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += step;
+    }
+    h
+}
+
+/// Captures a compact screen JPEG + 64-bit pixel-change hash for Skydive Live Duplex video streaming.
+pub fn capture_fast_screen_jpeg_with_hash(screen_index: usize, max_width: u32) -> Result<(Vec<u8>, u32, u32, u64, f64, String)> {
+    let (jpeg, w, h, ms, label) = capture_monitor_jpeg(screen_index, max_width)?;
+    let hash = compute_frame_hash_64(&jpeg);
+    Ok((jpeg, w, h, hash, ms, label))
+}
+
+/// Ensures Discord Desktop (`Discord.exe`) is open and focused, returning its window rect.
+fn ensure_discord_desktop_focused() -> Result<(HWND, RECT, String)> {
+    let find_discord = || {
+        enumerate_visible_windows().into_iter().find(|w| {
+            process_image_basename(w.pid).is_some_and(|p| p == "discord.exe") && w.width > 300 && w.height > 200
+        })
+    };
+    let win = if let Some(w) = find_discord() {
+        w
+    } else {
+        let _ = launch_any_windows_app("discord")?;
+        let t0 = std::time::Instant::now();
+        let mut found = None;
+        while t0.elapsed() < std::time::Duration::from_secs(6) {
+            if let Some(w) = find_discord() {
+                found = Some(w);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        found.context("Discord Desktop-fönstret öppnades inte i tid — kontrollera att Discord är inloggat")?
+    };
+    let hwnd = HWND(win.hwnd as *mut core::ffi::c_void);
+    let mut focused_ok = force_foreground_window(hwnd);
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg_pid)) };
+    if !focused_ok || !process_image_basename(fg_pid).is_some_and(|p| p == "discord.exe") {
+        focused_ok = force_foreground_window(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg_pid)) };
+    }
+    anyhow::ensure!(
+        focused_ok && process_image_basename(fg_pid).is_some_and(|p| p == "discord.exe"),
+        "Kunde inte flytta fokus till Discord Desktop (annat fönster behöll fokus — skickar ingen input för säkerhets skull)"
+    );
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    Ok((hwnd, rect, active_window_context().title))
+}
+
+fn discord_title_matches_target(title: &str, target: &str) -> bool {
+    const IGNORE: &[&str] = &["discord", "dm", "chat", "chatt", "channel", "kanal", "med", "till", "to"];
+    let tl_full = title.to_lowercase();
+    let tl = tl_full.strip_suffix(" - discord").unwrap_or(&tl_full).trim();
+    let raw = target.trim().to_lowercase();
+    let stripped = raw.trim_start_matches(['@', '#', ' ']);
+    let cleaned_target = stripped.strip_prefix("discord ").unwrap_or(stripped).trim();
+    if cleaned_target.len() < 2 || IGNORE.contains(&cleaned_target) {
+        return false;
+    }
+    if tl.contains(cleaned_target) {
+        return true;
+    }
+    cleaned_target
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|tok| tok.len() >= 3 && !IGNORE.contains(tok))
+        .any(|tok| tl.contains(tok))
+}
+
+fn ensure_discord_still_foreground() -> Result<()> {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid)) };
+    anyhow::ensure!(
+        process_image_basename(fg_pid).is_some_and(|p| p == "discord.exe"),
+        "Discord tappade fokus — avbryter input för säkerhets skull"
+    );
+    Ok(())
+}
+
+/// Verified confirmation of a previously drafted Discord Desktop message:
+/// verifies `discord.exe` foreground focus, matching channel title, visible UIA composer, AND
+/// verifies the actual text inside the composer still matches `expected_text` BEFORE sending Enter!
+pub fn confirm_discord_desktop_send(expected_channel: &str, expected_text: &str) -> Result<String> {
+    let (_hwnd, rect, title) = ensure_discord_desktop_focused()?;
+    if !expected_channel.trim().is_empty() {
+        anyhow::ensure!(
+            discord_title_matches_target(&title, expected_channel),
+            "Discord visar nu '{}' istället för '{}' — avbryter sändning för säkerhets skull!",
+            title,
+            expected_channel
+        );
+    }
+    let snap = crate::uia_sta::scan_foreground_quick(8, 84)?;
+    let composer = snap
+        .controls
+        .iter()
+        .filter(|c| {
+            let ct = c.control_type.to_lowercase();
+            let nm = c.name.to_lowercase();
+            (ct.contains("edit") || ct.contains("document") || nm.contains("message") || nm.contains("meddelande"))
+                && c.width > 120
+                && c.height > 14
+                && c.y > rect.top + ((rect.bottom - rect.top) / 2)
+        })
+        .max_by_key(|c| c.y);
+    let Some(box_ctrl) = composer else {
+        anyhow::bail!("Hittade inget Discord-skrivfält i '{}' — avbryter sändning för säkerhets skull!", title);
+    };
+    ensure_discord_still_foreground()?;
+    let _ = click_at(box_ctrl.x, box_ctrl.y, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(90));
+
+    // Read back composer text cleanly via Ctrl+A -> Ctrl+C while preserving & restoring Levi's clipboard!
+    let prev_clip = get_clipboard_text();
+    let _ = clear_clipboard();
+    let _ = send_hotkey("ctrl+a");
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    let _ = send_hotkey("ctrl+c");
+    std::thread::sleep(std::time::Duration::from_millis(75));
+    let actual_text = get_clipboard_text().unwrap_or_default();
+    if let Some(prev) = prev_clip {
+        let _ = set_clipboard_text(&prev);
+    } else {
+        let _ = clear_clipboard();
+    }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want_norm = norm(expected_text);
+    let got_norm = norm(&actual_text);
+    anyhow::ensure!(
+        !want_norm.is_empty() && got_norm == want_norm,
+        "Texten i Discord-rutan ('{}') matchar inte utkastet ('{}') — avbryter sändning för säkerhets skull!",
+        got_norm.chars().take(60).collect::<String>(),
+        want_norm.chars().take(60).collect::<String>()
+    );
+
+    ensure_discord_still_foreground()?;
+    send_hotkey("enter")?;
+    Ok(format!("Verifierade kanal '{}' och utkaststext — skickade i Discord Desktop.", title))
+}
+
+/// Direct Discord Desktop automation (`Discord.exe`):
+/// - Uses Discord's built-in `Ctrl+K` Quick Switcher to jump to ANY friend/DM/channel in ~0.5 s!
+/// - Reads messages via UIA tree (`read`)
+/// - Writes UTF-16 message directly into the Discord composer (`write` / `send`, verified focused!)
+/// - Starts or hangs up Voice Calls via Discord UIA button matching (`call` / `hangup`)!
+pub fn discord_desktop_control(
+    action: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+    send_immediately: bool,
+) -> Result<(bool, String)> {
+    let act = action.trim().to_ascii_lowercase();
+    let (_hwnd, rect, mut title) = ensure_discord_desktop_focused()?;
+
+    // 1. Navigate to friend / DM / channel using Discord's universal Ctrl+K Quick Switcher
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = send_hotkey("esc");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = send_hotkey("ctrl+k");
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        let _ = paste_text_with_clipboard_restore(t, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(420));
+        let _ = send_hotkey("enter");
+        std::thread::sleep(std::time::Duration::from_millis(480));
+        title = active_window_context().title;
+        if matches!(act.as_str(), "call" | "voice_call" | "ring" | "write" | "draft" | "send") {
+            anyhow::ensure!(
+                discord_title_matches_target(&title, t),
+                "SAFETY_ABORT: Discord bytte inte till '{}' (visar '{}') — avbryter '{}' för att inte råka kontakta fel person!",
+                t,
+                title,
+                act
+            );
+        }
+    }
+
+    match act.as_str() {
+        "open" | "navigate" => Ok((
+            true,
+            format!("Discord Desktop fokuserad på '{}' (navigerade till '{}')", title, target.unwrap_or("aktuell vy")),
+        )),
+        "read" => {
+            ensure_discord_still_foreground()?;
+            let snap = crate::uia_sta::scan_foreground_quick(8, 80)?;
+            Ok((
+                true,
+                format!(
+                    "Discord Desktop '{}' ({} UIA-kontroller):\n{}",
+                    title,
+                    snap.controls.len(),
+                    snap.format_compact(3200)
+                ),
+            ))
+        }
+        "call" | "voice_call" | "ring" => {
+            ensure_discord_still_foreground()?;
+            let snap = crate::uia_sta::scan_foreground_quick(8, 96)?;
+            let call_btn = snap.controls.iter().find(|c| {
+                let ct = c.control_type.to_lowercase();
+                let is_btn = ct.contains("button") || ct.contains("menuitem");
+                let n = c.name.to_lowercase();
+                is_btn
+                    && (n.contains("start voice call")
+                        || n.contains("starta röstsamtal")
+                        || n.contains("voice call")
+                        || n.contains("röstsamtal")
+                        || n.contains("join voice")
+                        || n.contains("anslut röst"))
+                    && !n.contains("video")
+                    && c.width > 0
+                    && c.height > 0
+            });
+            if let Some(btn) = call_btn {
+                ensure_discord_still_foreground()?;
+                let (cx, cy) = (btn.x, btn.y);
+                let _ = click_at(cx, cy, false)?;
+                Ok((
+                    true,
+                    format!("Ringde på Discord i '{}' genom att klicka '{}' @({cx},{cy})!", title, btn.name),
+                ))
+            } else {
+                anyhow::bail!(
+                    "Hittade inte 'Start Voice Call / Starta röstsamtal'-knappen i '{}' via UIA — kontrollera att en DM-chatt med vännen är öppen.",
+                    title
+                )
+            }
+        }
+        "hangup" | "disconnect" | "leave_call" => {
+            ensure_discord_still_foreground()?;
+            let snap = crate::uia_sta::scan_foreground_quick(8, 96)?;
+            let btn = snap.controls.iter().find(|c| {
+                let ct = c.control_type.to_lowercase();
+                let is_btn = ct.contains("button") || ct.contains("menuitem");
+                let n = c.name.to_lowercase();
+                is_btn
+                    && (n.contains("disconnect") || n.contains("koppla från") || n.contains("leave call") || n.contains("lämna samtal"))
+                    && c.width > 0
+                    && c.height > 0
+            });
+            if let Some(b) = btn {
+                ensure_discord_still_foreground()?;
+                let (cx, cy) = (b.x, b.y);
+                let _ = click_at(cx, cy, false)?;
+                Ok((true, format!("La på Discord-samtalet ('{}' @({cx},{cy}))", b.name)))
+            } else {
+                anyhow::bail!("Hittade inget aktivt Discord-samtal att lägga på i '{title}'")
+            }
+        }
+        "write" | "draft" | "send" => {
+            let raw_msg = message.unwrap_or("").trim();
+            anyhow::ensure!(!raw_msg.is_empty(), "Inget meddelande angivet att skriva i Discord");
+            // Strip newlines when drafting without send so Enter cannot sneak through!
+            let safe_msg = if send_immediately {
+                raw_msg.to_string()
+            } else {
+                raw_msg.replace(['\r', '\n'], " ")
+            };
+
+            // Verify Discord is still genuinely foreground before touching input!
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid)) };
+            anyhow::ensure!(
+                process_image_basename(fg_pid).is_some_and(|p| p == "discord.exe"),
+                "Discord tappade fokus innan texten skrevs — avbryter för säkerhets skull"
+            );
+
+            // Focus Discord's message composer: UIA Edit/Document box near bottom FIRST, fallback to composer geometry
+            let mut focused_box = false;
+            if let Ok(snap) = crate::uia_sta::scan_foreground_quick(8, 84)
+                && let Some(box_ctrl) = snap
+                    .controls
+                    .iter()
+                    .filter(|c| {
+                        let ct = c.control_type.to_lowercase();
+                        let nm = c.name.to_lowercase();
+                        (ct.contains("edit") || ct.contains("document") || nm.contains("message") || nm.contains("meddelande"))
+                            && c.width > 120
+                            && c.height > 14
+                            && c.y > rect.top + ((rect.bottom - rect.top) / 2)
+                    })
+                    .max_by_key(|c| c.y)
+            {
+                // Re-verify Discord Desktop still holds foreground AFTER ~300ms UIA scan before clicking/pasting!
+                ensure_discord_still_foreground()?;
+                let _ = click_at(box_ctrl.x, box_ctrl.y, false);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                focused_box = true;
+            }
+            if !focused_box {
+                return Ok((
+                    false,
+                    format!(
+                        "Hittade inget öppet Discord-skrivfält i '{}' (är rätt DM/kanal öppen?). Inget utkast sparades.",
+                        title
+                    ),
+                ));
+            }
+
+            ensure_discord_still_foreground()?;
+            let _ = paste_text_with_clipboard_restore(&safe_msg, true)?;
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            if send_immediately {
+                ensure_discord_still_foreground()?;
+                send_hotkey("enter")?;
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Ok((
+                    true,
+                    format!("Skrev och skickade i Discord Desktop ('{}'): \"{}\"", title, safe_msg),
+                ))
+            } else {
+                Ok((
+                    true,
+                    format!(
+                        "Skrev in meddelandet synligt i Discord Desktop ('{}'): \"{}\" — ej skickat ännu (säg 'Ja' eller 'Skicka' för att skicka).",
+                        title, safe_msg
+                    ),
+                ))
+            }
+        }
+        other => anyhow::bail!("Okänd Discord-åtgärd '{other}' (använd open/navigate/read/write/send/call/hangup)"),
+    }
+}
+
+/// Direct control for local coding apps (**Antigravity** and **Claude Desktop**):
+/// opens/focuses the app, reads its live UIA state, or injects a coding prompt cleanly!
+pub fn coding_app_control(
+    app: &str,
+    action: &str,
+    prompt: Option<&str>,
+    submit: bool,
+) -> Result<String> {
+    let app_low = app.trim().to_ascii_lowercase();
+    let target_app = if app_low.contains("claude") || app_low.contains("cloude") {
+        "claude"
+    } else {
+        "antigravity"
+    };
+    let launch_msg = launch_any_windows_app(target_app)?;
+    let act = action.trim().to_ascii_lowercase();
+    if act == "open" || act == "focus" {
+        return Ok(launch_msg);
+    }
+    // Verify foreground process genuinely belongs to the target coding app for BOTH `read` and `prompt`!
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid)) };
+    let fg_proc = process_image_basename(fg_pid).unwrap_or_default();
+    let expected_ok = if target_app == "claude" {
+        fg_proc.contains("claude")
+    } else {
+        fg_proc.contains("antigravity")
+    };
+    anyhow::ensure!(
+        expected_ok,
+        "{target_app} har inte fokus (aktiv process: '{fg_proc}') — väntar tills appen är i förgrunden innan '{act}' körs!"
+    );
+    let snap = crate::uia_sta::scan_foreground_quick(8, 84)?;
+    if act == "read" || act == "status" {
+        return Ok(format!(
+            "{} ({} UIA-kontroller):\n{}",
+            launch_msg,
+            snap.controls.len(),
+            snap.format_compact(3200)
+        ));
+    }
+    if act == "prompt" || act == "write" || act == "send" {
+        let p = prompt.unwrap_or("").trim();
+        anyhow::ensure!(!p.is_empty(), "Ingen prompt angiven för {target_app}");
+        let mut rect = RECT::default();
+        let _ = unsafe { GetWindowRect(fg_hwnd, &mut rect) };
+        if let Some(box_ctrl) = snap
+            .controls
+            .iter()
+            .filter(|c| {
+                let ct = c.control_type.to_lowercase();
+                (ct.contains("edit") || ct.contains("document")) && c.width > 140 && c.height > 16
+            })
+            .max_by_key(|c| c.y)
+        {
+            let _ = click_at(box_ctrl.x, box_ctrl.y, false);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        } else if rect.right > rect.left + 200 && rect.bottom > rect.top + 200 {
+            let cx = rect.left + (rect.right - rect.left) / 2;
+            let cy = rect.bottom - 95;
+            let _ = click_at(cx, cy, false);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        let _ = paste_text_with_clipboard_restore(p, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if submit {
+            let _ = send_hotkey("enter");
+        }
+        return Ok(format!(
+            "Skrev prompt i {target_app} (skickad={submit}): \"{}\"",
+            p.chars().take(120).collect::<String>()
+        ));
+    }
+    anyhow::bail!("Okänd coding_apps-åtgärd '{act}' (använd open/read/prompt)")
+}
+
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn steam_vdf_parser_and_game_aliases_work() {
+        assert_eq!(
+            extract_vdf_value("\t\"appid\"\t\t\"730\"", "appid").as_deref(),
+            Some("730")
+        );
+        let sample = vec![
+            SteamGame { appid: "730".into(), name: "Counter-Strike 2".into(), library_path: "C:\\Steam".into() },
+            SteamGame { appid: "359550".into(), name: "Tom Clancy's Rainbow Six Siege".into(), library_path: "C:\\Steam".into() },
+            SteamGame { appid: "623990".into(), name: "Tom Clancy's Rainbow Six Siege - Test Server".into(), library_path: "C:\\Steam".into() },
+            SteamGame { appid: "3527290".into(), name: "PEAK".into(), library_path: "C:\\Steam".into() },
+            SteamGame { appid: "2073850".into(), name: "THE FINALS".into(), library_path: "C:\\Steam".into() },
+        ];
+        assert_eq!(match_steam_game_in_list("cs2", &sample).unwrap().appid, "730");
+        assert_eq!(match_steam_game_in_list("Counter Strike", &sample).unwrap().appid, "730");
+        assert_eq!(match_steam_game_in_list("siege", &sample).unwrap().appid, "359550");
+        // Unrelated app names & short substrings MUST NEVER false-match Steam games!
+        assert!(match_steam_game_in_list("ea", &sample).is_none());
+        assert!(match_steam_game_in_list("ea app", &sample).is_none());
+        assert!(match_steam_game_in_list("the", &sample).is_none());
+        assert!(match_steam_game_in_list("The GIMP", &sample).is_none());
+        // Discord title matcher rejects stop-word prefixes & bare "Discord" against any DM/channel title!
+        assert!(!discord_title_matches_target("@Stelzebub - Discord", "Discord"));
+        assert!(!discord_title_matches_target("@Stelzebub - Discord", "@discord"));
+        assert!(!discord_title_matches_target("@Stelzebub - Discord", "Discord Tim"));
+        assert!(!discord_title_matches_target("@Stelzebub - Discord", "@ Tim"));
+        assert!(discord_title_matches_target("@Stelzebub - Discord", "@Stelzebub"));
+        assert!(discord_title_matches_target("#general - Discord", "# general"));
+        assert_ne!(compute_frame_hash_64(b"frame-a"), compute_frame_hash_64(b"frame-b"));
+    }
 
     #[test]
     fn launch_app_blocks_shell_injection_metacharacters() {

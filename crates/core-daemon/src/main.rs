@@ -402,10 +402,14 @@ async fn main() -> Result<()> {
                 });
             }
 
-            // Shared global hotkey state for cjpais/Handy Dictation (configurable hotkey & hold/toggle mode!) & Global Panic Stop (Pause / Ctrl+Shift+Space)
+            // Shared global hotkey state for Push-to-Talk (`Ctrl+Space`), cjpais/Handy Dictation (`Ctrl+Alt+Space`) & Global Panic Stop (`Pause` / `Ctrl+Shift+Space` / Double-Esc)
             let dictation_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ptt_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ptt_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
                 let dict_flag = dictation_held.clone();
+                let ptt_flag = ptt_held.clone();
+                let ptt_abort_flag = ptt_aborted.clone();
                 let hk_agent = agent.clone();
                 std::thread::spawn(move || {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -440,12 +444,36 @@ async fn main() -> Result<()> {
                     let mut last_esc_tap: Option<std::time::Instant> = None;
                     let mut dict_key_was_down = false;
                     let mut toggle_active = false;
+                    // Release-skew guard: after Ctrl+Alt+Space (Handy) or Ctrl+Shift+Space (Panic),
+                    // block PTT until Space is released so releasing Alt/Shift 15 ms early never misfires PTT!
+                    let mut ptt_blocked_until_space_up = false;
                     loop {
-                        let (dict_hotkey, dict_toggle) = {
-                            let d = &hk_agent.cfg.read().dictation;
-                            (d.hotkey.clone(), d.mode.eq_ignore_ascii_case("toggle"))
+                        let (dict_hotkey, dict_toggle, ptt_hotkey) = {
+                            let c = hk_agent.cfg.read();
+                            (
+                                c.dictation.hotkey.clone(),
+                                c.dictation.mode.eq_ignore_ascii_case("toggle"),
+                                c.speech_gate.push_to_talk_hotkey.clone(),
+                            )
                         };
                         let (need_ctrl, need_alt, need_shift, main_vk) = parse_dict_hotkey(&dict_hotkey);
+                        let (ptt_ctrl, ptt_alt, ptt_shift, ptt_vk) = {
+                            let (mut c, mut a, mut s, mut vk) = (false, false, false, VK_SPACE.0 as i32);
+                            for part in ptt_hotkey.split('+') {
+                                match part.trim().to_ascii_lowercase().as_str() {
+                                    "ctrl" | "control" => c = true,
+                                    "alt" => a = true,
+                                    "shift" => s = true,
+                                    "space" => vk = VK_SPACE.0 as i32,
+                                    ch if ch.len() == 1 => vk = ch.as_bytes()[0].to_ascii_uppercase() as i32,
+                                    _ => {}
+                                }
+                            }
+                            if !c && !a && !s {
+                                c = true;
+                            }
+                            (c, a, s, vk)
+                        };
                         unsafe {
                             let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                             let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -454,6 +482,11 @@ async fn main() -> Result<()> {
                             let pause = (GetAsyncKeyState(VK_PAUSE.0 as i32) as u16 & 0x8000) != 0;
                             let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                             let main_down = (GetAsyncKeyState(main_vk) as u16 & 0x8000) != 0;
+                            let ptt_down = (GetAsyncKeyState(ptt_vk) as u16 & 0x8000) != 0;
+
+                            if !ptt_down && !space {
+                                ptt_blocked_until_space_up = false;
+                            }
 
                             // OpenUltron physical Double-Esc Panic Stop (2 Esc taps within 450 ms)
                             let mut double_esc_triggered = false;
@@ -470,9 +503,14 @@ async fn main() -> Result<()> {
 
                             // Global Panic Stop (<20 ms): Pause OR Ctrl+Shift+Space OR Double-Esc
                             let panic_now = pause || (ctrl && shift && space) || double_esc_triggered;
+                            if panic_now {
+                                ptt_blocked_until_space_up = true;
+                                ptt_abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             if panic_now && !panic_was_down {
                                 toggle_active = false;
                                 dict_flag.store(false, std::sync::atomic::Ordering::Release);
+                                ptt_flag.store(false, std::sync::atomic::Ordering::Release);
                                 let ms = hk_agent.trigger_global_panic_stop();
                                 println!("[hotkey] GLOBALT NÖDSTOPP utfört på {ms:.1} ms!");
                             }
@@ -483,6 +521,10 @@ async fn main() -> Result<()> {
                                 && ctrl == need_ctrl
                                 && alt == need_alt
                                 && shift == need_shift;
+                            if dict_combo {
+                                ptt_blocked_until_space_up = true;
+                                ptt_abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             if dict_toggle {
                                 if dict_combo && !dict_key_was_down {
                                     toggle_active = !toggle_active;
@@ -493,19 +535,111 @@ async fn main() -> Result<()> {
                                 dict_flag.store(dict_combo, std::sync::atomic::Ordering::Release);
                             }
                             dict_key_was_down = dict_combo;
+
+                            // Push-to-Talk: honors configured `speech_gate.push_to_talk_hotkey` (default Ctrl+Space)
+                            // with release-skew protection against Ctrl+Alt+Space (Handy) & Ctrl+Shift+Space (Panic)!
+                            let ptt_now = !ptt_blocked_until_space_up
+                                && ptt_down
+                                && ctrl == ptt_ctrl
+                                && alt == ptt_alt
+                                && shift == ptt_shift;
+                            ptt_flag.store(ptt_now, std::sync::atomic::Ordering::Release);
                         }
                         std::thread::sleep(std::time::Duration::from_millis(15));
                     }
                 });
             }
 
-            // Spawn the live hands-free Voice + Handy Dictation Loop sharing the exact same SolAgentRuntime
+            // Spawn Skydive Live Screen Frame Streaming loop (`input.video.append` on BOTH gemini-live-1 & gemini-live-duplex-1!)
+            // Fail-closed privacy guard (blocks on password manager, password field, OR UIA timeout/error),
+            // re-checks Air-Gap right before send, sets Duplex CaMeL taint BEFORE send, and writes off Tokio threads!
+            {
+                let scr_agent = agent.clone();
+                tokio::spawn(async move {
+                    use base64::Engine as _;
+                    let mut last_hash: u64 = 0;
+                    let mut last_rec_ui = false;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                        // Keep `sol ui` `● Rec` badge synced even when 24-step cap auto-stops the recorder!
+                        let cur_rec = scr_agent.shortcuts.is_recording();
+                        if cur_rec != last_rec_ui {
+                            last_rec_ui = cur_rec;
+                            scr_agent.sync_linger_ui_state(None);
+                        }
+                        if !scr_agent.duplex.is_connected()
+                            || !scr_agent.duplex.supports_video_stream()
+                            || scr_agent.duplex_disallowed_by_air_gap()
+                        {
+                            last_hash = 0;
+                            continue;
+                        }
+                        let capture_res = tokio::task::spawn_blocking(|| {
+                            let is_pw_title = |t: &str| {
+                                let l = t.to_lowercase();
+                                l.contains("1password")
+                                    || l.contains("bitwarden")
+                                    || l.contains("keepass")
+                                    || l.contains("lösenord")
+                                    || l.contains("password")
+                            };
+                            let fg = os_navigator::active_window_context();
+                            if is_pw_title(&fg.title)
+                                || os_navigator::enumerate_visible_windows()
+                                    .iter()
+                                    .any(|w| is_pw_title(&w.title))
+                            {
+                                return Ok(None);
+                            }
+                            // Fail-closed privacy scan: if UIA errors OR hits 250ms watchdog (`fell_back_to_visual`)
+                            // OR detects a password field, skip streaming the frame to Gemini Cloud!
+                            match os_navigator::uia_sta::scan_foreground_quick(4, 24) {
+                                Ok(s) if !s.fell_back_to_visual && !s.has_password_field => {}
+                                _ => return Ok(None),
+                            }
+                            os_navigator::capture_fast_screen_jpeg_with_hash(0, 768).map(Some)
+                        })
+                        .await;
+                        if let Ok(Ok(Some((jpeg, _w, _h, hash, _ms, _lbl)))) = capture_res
+                            && hash != last_hash
+                            && !jpeg.is_empty()
+                        {
+                            // Re-verify Air-Gap & connection AFTER ~300ms blocking capture before transmitting!
+                            if !scr_agent.duplex.is_connected() || scr_agent.duplex_disallowed_by_air_gap() {
+                                last_hash = 0;
+                                continue;
+                            }
+                            last_hash = hash;
+                            // Taint Duplex CaMeL BEFORE the desktop frame leaves for Gemini Cloud!
+                            scr_agent.duplex_tainted.store(true, std::sync::atomic::Ordering::Release);
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                            let dup = scr_agent.duplex.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = dup.send_screen_jpeg_b64(&b64);
+                            })
+                            .await;
+                        }
+                    }
+                });
+            }
+
+            // Spawn the live hands-free + Ctrl+Space PTT + Handy Dictation Voice Loop sharing the exact same SolAgentRuntime
             let voice_agent = agent.clone();
             let voice_root = root.clone();
             let rt_handle = tokio::runtime::Handle::current();
             let dict_loop_flag = dictation_held.clone();
+            let ptt_loop_flag = ptt_held.clone();
+            let ptt_abort_loop_flag = ptt_aborted.clone();
             std::thread::spawn(move || {
-                if let Err(e) = run_live_voice_loop(voice_root, voice_agent, rt_handle, dict_loop_flag, cloud_ready) {
+                if let Err(e) = run_live_voice_loop(
+                    voice_root,
+                    voice_agent,
+                    rt_handle,
+                    dict_loop_flag,
+                    ptt_loop_flag,
+                    ptt_abort_loop_flag,
+                    cloud_ready,
+                ) {
                     eprintln!("[voice-loop] Error: {e}");
                 }
             });
@@ -572,6 +706,10 @@ async fn main() -> Result<()> {
                             | cognitive_router::InstantCommand::StopSpeaking
                             | cognitive_router::InstantCommand::MeetingControl { .. }
                             | cognitive_router::InstantCommand::ToggleAirGap { .. }
+                            | cognitive_router::InstantCommand::TogglePtt { .. }
+                            | cognitive_router::InstantCommand::ShortcutRecord { .. }
+                            | cognitive_router::InstantCommand::SaveShortcut { .. }
+                            | cognitive_router::InstantCommand::LaunchSteamGame { .. }
                     )
                 );
                 if agent.duplex.is_active() && agent.duplex_disallowed_by_air_gap() {
@@ -951,6 +1089,49 @@ async fn main() -> Result<()> {
                 }
                 Json(serde_json::json!({ "ok": true, "duplex": agent.duplex.status() })).into_response()
             }
+            async fn ptt_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let next = body["enabled"]
+                    .as_bool()
+                    .unwrap_or_else(|| !agent.ptt_enabled.load(std::sync::atomic::Ordering::Acquire));
+                agent.ptt_enabled.store(next, std::sync::atomic::Ordering::Release);
+                agent.sync_linger_ui_state(None);
+                Json(serde_json::json!({ "ok": true, "ptt_enabled": next })).into_response()
+            }
+            async fn shortcuts_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                Json(serde_json::json!({
+                    "ok": true,
+                    "recording": agent.shortcuts.is_recording(),
+                    "shortcuts": agent.shortcuts.list_shortcuts(),
+                }))
+                .into_response()
+            }
+            async fn shortcuts_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                // Clear any stale Panic Stop flag so user-triggered UI/API shortcut runs succeed cleanly!
+                agent.panic_stop_flag.store(false, std::sync::atomic::Ordering::Release);
+                let rec = agent.execute_tool_with_ui("shortcut_trainer", &body, false).await;
+                let ok = !rec.result.starts_with("Verktygsfel");
+                Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms })).into_response()
+            }
 
             let app = build_pwa_router(state).merge(
                 axum::Router::new()
@@ -966,6 +1147,8 @@ async fn main() -> Result<()> {
                     .route("/api/tasks", axum::routing::get(tasks_get_handler).post(tasks_post_handler))
                     .route("/api/proactive", axum::routing::get(proactive_get_handler).post(proactive_post_handler))
                     .route("/api/duplex", axum::routing::get(duplex_get_handler))
+                    .route("/api/ptt", post(ptt_post_handler))
+                    .route("/api/shortcuts", axum::routing::get(shortcuts_get_handler).post(shortcuts_post_handler))
                     .with_state((agent, pin)),
             );
             let listener = tokio::net::TcpListener::bind(&cfg.integrations.pwa_bind).await?;
@@ -1107,6 +1290,8 @@ fn run_live_voice_loop(
     agent: Arc<SolAgentRuntime>,
     rt: tokio::runtime::Handle,
     dictation_held: Arc<std::sync::atomic::AtomicBool>,
+    ptt_held: Arc<std::sync::atomic::AtomicBool>,
+    ptt_aborted: Arc<std::sync::atomic::AtomicBool>,
     cloud_ready: bool,
 ) -> Result<()> {
     use std::io::{BufRead, BufReader};
@@ -1205,19 +1390,23 @@ fn run_live_voice_loop(
     )));
     let mut utt_buf: Vec<f32> = Vec::with_capacity(mic_sr as usize * 12);
     let mut dict_buf: Vec<f32> = Vec::with_capacity(mic_sr as usize * 20);
-    // 120 ms pre-roll ring buffer so 80 ms asymmetric VAD onset NEVER clips initial consonants ("Hej Sol" -> "ej Sol")!
+    let mut ptt_buf: Vec<f32> = Vec::with_capacity(mic_sr as usize * 20);
+    // 120 ms pre-roll ring buffer so 65 ms asymmetric VAD onset NEVER clips initial consonants ("Hej Sol" -> "ej Sol")!
     let pre_roll_cap_samples = (mic_sr as usize * 120) / 1000;
     let mut pre_roll: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(pre_roll_cap_samples + 2048);
     let mut is_capturing = false;
     let mut was_dictating = false;
+    let mut was_ptt = false;
     let mut smart_turn_extended = false;
     let mut smart_turn_deadline: Option<Instant> = None;
-    let turn_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Active turn refcount (AtomicUsize instead of AtomicBool so preempted Turn 1 exiting NEVER clears busy while Turn 2 runs!)
+    let turn_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last_reply = Arc::new(parking_lot::RwLock::new(
-        "Redo. Säg \"Hej Sol\" eller håll Ctrl+Alt+Space för diktering.".to_string(),
+        "Redo. Håll Ctrl+Space (PTT) eller säg \"Hej Sol\".".to_string(),
     ));
     let utt_wav = root.join("data/_live_utt.wav");
     let dict_wav = root.join("data/_dictation.wav");
+    let ptt_wav = root.join("data/_ptt_utt.wav");
 
     let mut aec3_render_sr = 48000u32;
     let mut aec3 = audio_engine::SonoraAec3::new(aec3_render_sr, mic_sr, 30);
@@ -1225,10 +1414,24 @@ fn run_live_voice_loop(
     let mut barge_in_gap_ms = 0u64;
     let mut barge_in_buf: Vec<f32> = Vec::with_capacity(mic_sr as usize * 2);
 
-    agent.set_ui_status("idle", "Sol — Lyssnar lokalt", &last_reply.read());
-    println!("[voice-loop] SOL-OS v3.5 LIVE & HOT! Full-Duplex WebRTC AEC3 + Paralingvistik + 4-Way TurnJudge + Handy PTT.");
+    // Clean post-AEC3 linear microphone gain boost (`+6 dB` = 2x default, clamped <=12 dB) so quiet speech
+    // registers cleanly WITHOUT distorting WebRTC AEC3's linear adaptive echo canceller or barge-in floor!
+    let mic_gain_db = cfg.speech_gate.mic_gain_db.clamp(0.0, 12.0);
+    let mic_lin_gain = 10.0_f32.powf(mic_gain_db / 20.0);
+    let boost_for_asr = |samples: &[f32]| -> Vec<f32> {
+        if mic_lin_gain > 1.01 {
+            samples.iter().map(|&s| (s * mic_lin_gain).clamp(-0.98, 0.98)).collect()
+        } else {
+            samples.to_vec()
+        }
+    };
 
-    while let Ok(chunk) = mic_rx.recv() {
+    agent.set_ui_status("idle", "Sol — Ready", &last_reply.read());
+    println!(
+        "[voice-loop] SOL-OS Skydive LIVE & HOT! Post-AEC3 mic boost=+{mic_gain_db:.1} dB ({mic_lin_gain:.2}x) | Ctrl+Space PTT | Ctrl+Alt+Space Handy | WebRTC AEC3."
+    );
+
+    while let Ok(raw_chunk) = mic_rx.recv() {
         // Feed live WASAPI speaker far-end reference into pure-Rust WebRTC AEC3 continuously (supports 8-384 kHz)!
         let (far_samples, far_sr) = audio_engine::drain_far_end_samples();
         if !far_samples.is_empty() {
@@ -1238,6 +1441,8 @@ fn run_live_voice_loop(
             }
             aec3.feed_render(&far_samples);
         }
+        // Keep `raw_chunk` strictly linear for WebRTC AEC3 & barge-in; apply boost ONLY to non-AEC ASR/VAD buffers!
+        let chunk = boost_for_asr(&raw_chunk);
 
         // A. Built-in `cjpais/Handy` Dictation Mode (dynamic config read -> works even while Sol replies!)
         let dict_enabled = agent.cfg.read().dictation.enabled;
@@ -1245,6 +1450,17 @@ fn run_live_voice_loop(
         if dict_now {
             if !was_dictating {
                 was_dictating = true;
+                if was_ptt {
+                    was_ptt = false;
+                    ptt_buf.clear();
+                    agent.ptt_active.store(false, Ordering::Release);
+                    agent.sync_linger_ui_state(None);
+                    // Unlatch PTT's audio stop ONLY if no preempted turn is still winding down!
+                    if turn_busy.load(Ordering::Acquire) == 0 {
+                        audio_engine::clear_audio_stop();
+                        agent.panic_stop_flag.store(false, Ordering::Release);
+                    }
+                }
                 is_capturing = false;
                 smart_turn_extended = false;
                 smart_turn_deadline = None;
@@ -1304,8 +1520,138 @@ fn run_live_voice_loop(
             continue;
         }
 
+        // A2. Dedicated `Ctrl+Space` Push-to-Talk to Sol (0 ms VAD wait on release, skips wake-word gate!)
+        let ptt_now = ptt_held.load(Ordering::Acquire);
+        if ptt_now {
+            if !was_ptt {
+                was_ptt = true;
+                ptt_aborted.store(false, Ordering::Release);
+                is_capturing = false;
+                smart_turn_extended = false;
+                smart_turn_deadline = None;
+                utt_buf.clear();
+                ptt_buf.clear();
+                vad.reset();
+                // Pressing Ctrl+Space cleanly interrupts any in-flight turn or Duplex playback so audio never overlaps!
+                agent.panic_stop_flag.store(true, Ordering::Release);
+                audio_engine::request_audio_stop();
+                if agent.duplex.is_active() {
+                    agent.duplex.stop();
+                    if agent.router.active_response_mode() == sol_types::ResponseMode::Duplex {
+                        let _ = agent.router.set_response_mode(sol_types::ResponseMode::Text);
+                    }
+                }
+                agent.ptt_active.store(true, Ordering::Release);
+                agent.sync_linger_ui_state(None);
+                let _ = agent.play_earcon("ack_ok");
+                agent.set_ui_status("listening", "Sol · PTT Listening...", "Håll Ctrl+Space och prata...");
+            }
+            if ptt_buf.len() < mic_sr as usize * 25 {
+                ptt_buf.extend_from_slice(&chunk);
+            }
+            continue;
+        } else if was_ptt {
+            was_ptt = false;
+            agent.ptt_active.store(false, Ordering::Release);
+            agent.sync_linger_ui_state(None);
+            // If Global Panic Stop or Handy Dictation aborted PTT mid-hold, discard buffer cleanly and keep Panic Stop latched!
+            if ptt_aborted.swap(false, Ordering::AcqRel) {
+                ptt_buf.clear();
+                continue;
+            }
+            let mut spawned_turn = false;
+            if ptt_buf.len() > (mic_sr as usize / 6) {
+                let t_ptt = Instant::now();
+                agent.set_ui_status("thinking", "Sol · PTT Tolkar...", "Förstår...");
+                let _ = voice_bridge::write_pcm_wav(&ptt_wav, &ptt_buf, mic_sr);
+                ptt_buf.clear();
+                let active_lang = agent.router.active_language();
+                let req = serde_json::json!({
+                    "cmd": "transcribe",
+                    "wav": ptt_wav.to_string_lossy(),
+                    "lang": active_lang.iso_code(),
+                    "denoise": true
+                });
+                match agent.call_warm_stt(&req) {
+                    Ok(parsed) if parsed["ok"].as_bool() != Some(false) => {
+                        // Re-check Panic Stop / Handy abort AFTER blocking ~250-500ms STT!
+                        if ptt_aborted.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                        let raw = parsed["text"].as_str().unwrap_or("").trim();
+                        let clean_text = speech_gate::filter_whisper_hallucination(raw);
+                        if !clean_text.is_empty() {
+                            println!(
+                                "[PTT Ctrl+Space] ({:.0} ms STT, lang={}) -> \"{clean_text}\"",
+                                parsed["ms"].as_f64().unwrap_or(0.0),
+                                active_lang.iso_code()
+                            );
+                            agent.meetings.append_utterance("Levi", &clean_text);
+                            turn_busy.fetch_add(1, Ordering::AcqRel);
+                            spawned_turn = true;
+                            let turn_agent = agent.clone();
+                            let last_reply_c = last_reply.clone();
+                            let asd_c = asd.clone();
+                            let busy_c = turn_busy.clone();
+                            let clean_owned = clean_text.clone();
+                            rt.spawn(async move {
+                                struct DecrPttBusy(Arc<std::sync::atomic::AtomicUsize>);
+                                impl Drop for DecrPttBusy {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
+                                }
+                                let _busy_guard = DecrPttBusy(busy_c);
+                                // NOTE: Do NOT clear `panic_stop_flag`/`GLOBAL_AUDIO_STOP` before `process_live_turn`!
+                                // `process_live_turn` acquires `self.turn_lock` first (so preempted Turn 1 sees the stop flags and aborts cleanly),
+                                // then clears both flags atomically once it owns `turn_lock`!
+                                match turn_agent.process_live_turn(&clean_owned, true).await {
+                                    Ok(out) => {
+                                        if !out.reply_spoken.is_empty() {
+                                            *last_reply_c.write() = out.reply_spoken.clone();
+                                            asd_c.lock().mark_sol_replied();
+                                        }
+                                        println!(
+                                            "[LATENCY] PTT | model={} | TOTAL={:.0}ms (0ms VAD wait!)",
+                                            out.model_used,
+                                            t_ptt.elapsed().as_secs_f64() * 1000.0
+                                        );
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[PTT/TURN] ERROR: {e}");
+                                        turn_agent.set_ui_status("idle", "Sol — Ready", &format!("Fel: {e}"));
+                                    }
+                                }
+                            });
+                        } else {
+                            agent.set_ui_status("idle", "Sol — Ready", &last_reply.read());
+                        }
+                    }
+                    Ok(parsed) => {
+                        eprintln!("[PTT/ASR] ok=false: {}", parsed["error"].as_str().unwrap_or("unknown"));
+                        agent.set_ui_status("idle", "Sol — Ready", &last_reply.read());
+                    }
+                    Err(e) => {
+                        eprintln!("[PTT/ASR] failed: {e}");
+                        agent.set_ui_status("idle", "Sol — Ready", &last_reply.read());
+                    }
+                }
+            } else {
+                ptt_buf.clear();
+                agent.set_ui_status("idle", "Sol — Ready", &last_reply.read());
+            }
+            if !spawned_turn {
+                // Only unlatch audio stop if neither Panic Stop fired mid-STT nor a preempted turn is still exiting!
+                if !ptt_aborted.swap(false, Ordering::AcqRel) && turn_busy.load(Ordering::Acquire) == 0 {
+                    audio_engine::clear_audio_stop();
+                    agent.panic_stop_flag.store(false, Ordering::Release);
+                }
+            }
+            continue;
+        }
+
         // B0. Full-Duplex Simultaneous Talk + Listen streaming (Gemini Live / NVIDIA PersonaPlex):
-        // Enforces Air-Gap Offline even mid-handshake (`is_active()`) and runs continuous WebRTC AEC3 once connected!
+        // Enforces Air-Gap Offline even mid-handshake (`is_active()`) and feeds LINEAR `raw_chunk` to WebRTC AEC3!
         if agent.duplex.is_active() {
             let disallowed = agent.duplex_disallowed_by_air_gap();
             if agent.router.active_response_mode() != sol_types::ResponseMode::Duplex || disallowed {
@@ -1315,20 +1661,19 @@ fn run_live_voice_loop(
                 }
                 agent.sync_linger_ui_state(None);
             } else if agent.duplex.is_connected() {
-                let cleaned = aec3.process_capture(&chunk);
+                let cleaned = aec3.process_capture(&raw_chunk);
                 if !cleaned.is_empty() {
-                    agent.duplex.send_mic_f32(&cleaned, mic_sr);
+                    let boosted = boost_for_asr(&cleaned);
+                    agent.duplex.send_mic_f32(&boosted, mic_sr);
                 }
                 continue;
             }
         }
 
-        // B. Full-Duplex Pure-Rust WebRTC AEC3 (`sonora`) running LIVE while SOL speaks:
-        //    Subtracts SOL's speaker audio in frequency domain, bridges 90 ms silent plosives, ignores brief
-        //    backchannel nods via `evaluate_turn_4way(true, ...)`, and seeds `utt_buf` directly on BargeIn
-        //    so opening words are NEVER wiped by VAD onset hysteresis!
-        if audio_engine::is_speaker_playing() {
-            let cleaned = aec3.process_capture(&chunk);
+        // B. Full-Duplex Pure-Rust WebRTC AEC3 (`sonora`) running LIVE while SOL speaks (strictly LINEAR `raw_chunk`!):
+        //    In PTT-only mode (`ptt_enabled=true`), skip ambient acoustic barge-in (user holds Ctrl+Space to interrupt!).
+        if audio_engine::is_speaker_playing() && !agent.ptt_enabled.load(Ordering::Acquire) {
+            let cleaned = aec3.process_capture(&raw_chunk);
             if !cleaned.is_empty() {
                 // If barge-in already fired and audio is completing its 20 ms cosine fade-out, keep capturing cleanly!
                 if is_capturing && audio_engine::is_audio_stop_requested() {
@@ -1396,7 +1741,7 @@ fn run_live_voice_loop(
         // Skip starting a new hands-free capture while an async turn is still executing,
         // EXCEPT if barge-in already seeded `utt_buf` (keep capturing user's interrupting words while turn exits!).
         // Also keep refreshing `pre_roll` so speech starting right as a turn or inter-sentence pause ends keeps its onset.
-        if turn_busy.load(Ordering::Acquire) {
+        if turn_busy.load(Ordering::Acquire) > 0 {
             if is_capturing && utt_buf.len() < mic_sr as usize * 12 {
                 utt_buf.extend_from_slice(&chunk);
             } else if !is_capturing {
@@ -1405,6 +1750,14 @@ fn run_live_voice_loop(
                     pre_roll.pop_front();
                 }
             }
+            continue;
+        }
+
+        // When Push-to-Talk mode is toggled ON in Sol UI, skip hands-free VAD auto-capture (listen ONLY on Ctrl+Space!)
+        if agent.ptt_enabled.load(Ordering::Acquire) {
+            is_capturing = false;
+            utt_buf.clear();
+            vad.reset();
             continue;
         }
 
@@ -1598,20 +1951,20 @@ fn run_live_voice_loop(
                 agent.router.set_user_prosody(prosody_cue);
 
                 // Stage 3 & 4: Non-blocking async dispatch so mic thread keeps draining for live acoustic barge-in + Handy PTT!
-                struct ResetBoolOnDrop(Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for ResetBoolOnDrop {
+                struct DecrTurnBusy(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for DecrTurnBusy {
                     fn drop(&mut self) {
-                        self.0.store(false, std::sync::atomic::Ordering::Release);
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     }
                 }
-                turn_busy.store(true, Ordering::Release);
+                turn_busy.fetch_add(1, Ordering::AcqRel);
                 vad.reset();
                 let turn_agent = agent.clone();
                 let turn_busy_c = turn_busy.clone();
                 let last_reply_c = last_reply.clone();
                 let asd_c = asd.clone();
                 rt.spawn(async move {
-                    let _busy_guard = ResetBoolOnDrop(turn_busy_c);
+                    let _busy_guard = DecrTurnBusy(turn_busy_c);
                     match turn_agent.process_live_turn(&clean_text, true).await {
                         Ok(out) => {
                             if !out.reply_spoken.is_empty() {

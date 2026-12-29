@@ -127,6 +127,10 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeechGateConfig {
     pub always_on_hands_free: bool,
+    #[serde(default)]
+    pub ptt_enabled: bool,
+    #[serde(default = "default_mic_gain_db")]
+    pub mic_gain_db: f32,
     pub push_to_talk_hotkey: String,
     pub push_to_mute_hotkey: String,
     pub panic_kill_hotkey: String,
@@ -149,6 +153,7 @@ pub struct SpeechGateConfig {
     pub discord_call_require_wake_word: bool,
 }
 
+fn default_mic_gain_db() -> f32 { 6.0 }
 fn default_vad_onset_ms() -> u64 { 80 }
 fn default_eot_threshold() -> f32 { 0.68 }
 fn default_campplus_threshold() -> f32 { 0.56 }

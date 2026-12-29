@@ -908,6 +908,26 @@ impl CognitiveRouter {
                     (true, Language::Swedish) => "Mötesinspelning startad.".into(),
                     (false, Language::Swedish) => "Mötesinspelning stoppad.".into(),
                 },
+                InstantCommand::TogglePtt { enable } => match (*enable, lang) {
+                    (true, Language::English) => "Push-to-Talk enabled — hold Ctrl+Space to talk.".into(),
+                    (false, Language::English) => "Push-to-Talk off — hands-free listening active.".into(),
+                    (true, Language::Swedish) => "Push-to-Talk på — håll inne Ctrl+Space när du pratar.".into(),
+                    (false, Language::Swedish) => "Push-to-Talk av — handsfree lyssning aktiv.".into(),
+                },
+                InstantCommand::ShortcutRecord { start } => match (*start, lang) {
+                    (true, Language::English) => "Recording shortcut steps — show me, then say 'save this as a shortcut <name>'.".into(),
+                    (false, Language::English) => "Stopped shortcut recording.".into(),
+                    (true, Language::Swedish) => "Spelar in snabbkommando — visa stegen och säg sedan 'spara detta som ett snabbkommando <namn>'.".into(),
+                    (false, Language::Swedish) => "Avbröt inspelningen av snabbkommandot.".into(),
+                },
+                InstantCommand::SaveShortcut { name } => match lang {
+                    Language::English => format!("Saved shortcut '{name}'."),
+                    Language::Swedish => format!("Sparade snabbkommandot '{name}'."),
+                },
+                InstantCommand::LaunchSteamGame { game } => match lang {
+                    Language::English => format!("Launching {game} via Steam."),
+                    Language::Swedish => format!("Startar {game} via Steam."),
+                },
                 InstantCommand::SwitchLanguage(l) => {
                     eff_lang = *l;
                     if speaker.is_owner()

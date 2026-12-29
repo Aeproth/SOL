@@ -103,7 +103,9 @@ organic_micro_sounds = true         # Subtle Apple-style taps (#649)
 
 [speech_gate]
 always_on_hands_free = true         # (#602)
-push_to_talk_hotkey = "Ctrl+Shift+Space"
+ptt_enabled = false                 # 1-click toggle in Sol UI: when true, listens ONLY while holding Ctrl+Space!
+mic_gain_db = 6.0                   # +6 dB (2x) post-AEC3 linear mic boost for quiet speaking voice without breaking AEC3!
+push_to_talk_hotkey = "Ctrl+Space"  # Hold Ctrl+Space to speak directly to Sol (0 ms VAD wait!)
 push_to_mute_hotkey = "Ctrl+Alt+M"
 panic_kill_hotkey = "Ctrl+Alt+Escape" # <10 ms kill switch (#393)
 command_palette_hotkey = "Alt+Space"  # (#485)

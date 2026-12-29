@@ -423,6 +423,11 @@ impl DuplexBridge {
         *b == "gemini_live" && !m.to_ascii_lowercase().contains("duplex")
     }
 
+    /// Both `gemini-live-1` and `gemini-live-duplex-1` support continuous 1 FPS `input.video.append` screen frames!
+    pub fn supports_video_stream(&self) -> bool {
+        *self.backend_name.read() == "gemini_live"
+    }
+
     pub fn status(&self) -> voice_bridge::DuplexStatus {
         voice_bridge::DuplexStatus {
             active: self.is_active(),
@@ -718,6 +723,18 @@ impl DuplexBridge {
             "text": text,
             "immediate": true,
         }))
+    }
+
+    /// Skydive live screen feed: pushes a changed desktop JPEG frame into Gemini Live session (`input.video.append`)!
+    pub fn send_screen_jpeg_b64(&self, jpeg_b64: &str) -> bool {
+        if !self.is_connected() || !self.supports_video_stream() || jpeg_b64.is_empty() {
+            return false;
+        }
+        self.send_json(&serde_json::json!({
+            "cmd": "image",
+            "jpeg_b64": jpeg_b64,
+        }))
+        .is_ok()
     }
 
     pub fn send_tool_result(&self, call_id: &str, name: &str, result: &str, is_error: bool) -> Result<()> {

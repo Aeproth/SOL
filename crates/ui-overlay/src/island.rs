@@ -71,6 +71,10 @@ struct LiveUiSnapshot {
     duplex_active: bool,
     duplex_backend: String,
     proactive_alert: String,
+    ptt_enabled: bool,
+    ptt_active: bool,
+    recording_shortcut: bool,
+    shortcut_count: usize,
 }
 
 impl Default for LiveUiSnapshot {
@@ -97,6 +101,10 @@ impl Default for LiveUiSnapshot {
             duplex_active: false,
             duplex_backend: String::new(),
             proactive_alert: String::new(),
+            ptt_enabled: false,
+            ptt_active: false,
+            recording_shortcut: false,
+            shortcut_count: 0,
         }
     }
 }
@@ -292,7 +300,11 @@ impl SolDynamicIslandApp {
                             if let Some(pa) = v["proactive_alert"].as_str() {
                                 g.proactive_alert = pa.to_string();
                             }
-                            is_active = g.streaming || g.duplex_active || !matches!(g.state, UiPillState::Idle);
+                            g.ptt_enabled = v["ptt_enabled"].as_bool().unwrap_or(false);
+                            g.ptt_active = v["ptt_active"].as_bool().unwrap_or(false);
+                            g.recording_shortcut = v["recording_shortcut"].as_bool().unwrap_or(false);
+                            g.shortcut_count = v["shortcut_count"].as_u64().unwrap_or(0) as usize;
+                            is_active = g.streaming || g.duplex_active || g.ptt_active || g.recording_shortcut || !matches!(g.state, UiPillState::Idle);
                         }
                     }
                 } else if let Ok(mut g) = sync_bg.lock() {
@@ -1004,16 +1016,13 @@ impl eframe::App for SolDynamicIslandApp {
 
                             ui.horizontal(|ui| {
                                 let mode_note = match self.snap.response_mode {
-                                    ResponseMode::Voice => format!("Gemini Voice ({})", self.snap.gemini_voice),
-                                    ResponseMode::Duplex => {
-                                        let b = if self.snap.duplex_backend.is_empty() { "live" } else { &self.snap.duplex_backend };
-                                        format!("Full-Duplex ({b})")
-                                    }
-                                    ResponseMode::Text => "Skydive Text".into(),
+                                    ResponseMode::Voice => "Voice",
+                                    ResponseMode::Duplex => "Duplex",
+                                    ResponseMode::Text => "Text",
                                 };
                                 let mut badges = Vec::new();
                                 if self.snap.running_tasks > 0 {
-                                    badges.push(format!("{} bg task", self.snap.running_tasks));
+                                    badges.push(format!("{} bg", self.snap.running_tasks));
                                 }
                                 if self.snap.meeting_recording {
                                     badges.push("REC".to_string());
@@ -1023,19 +1032,22 @@ impl eframe::App for SolDynamicIslandApp {
                                 } else {
                                     format!(" · {}", badges.join(" · "))
                                 };
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{mode_note}{suffix} · {} MiB · {}°C",
-                                        self.snap.vram_used_mib, self.snap.gpu_temp_c
-                                    ))
-                                    .color(TEXT_MUTED)
-                                    .monospace()
-                                    .size(10.5),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{mode_note}{suffix} · {}M · {}°C",
+                                            self.snap.vram_used_mib, self.snap.gpu_temp_c
+                                        ))
+                                        .color(TEXT_MUTED)
+                                        .monospace()
+                                        .size(10.0),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let mix_btn = ui.add(
                                         egui::Button::new(
-                                            egui::RichText::new(if self.show_mixer { "Hide mix" } else { "Mix" })
+                                            egui::RichText::new(if self.show_mixer { "Hide" } else { "Mix" })
                                                 .color(TEXT_MUTED)
                                                 .size(10.5),
                                         )
@@ -1045,6 +1057,68 @@ impl eframe::App for SolDynamicIslandApp {
                                     over_control |= mix_btn.hovered() || mix_btn.is_pointer_button_down_on();
                                     if mix_btn.clicked() {
                                         self.show_mixer = !self.show_mixer;
+                                    }
+
+                                    // Teachable Shortcut Recorder button ("Visa Sol -> Spara snabbkommando")
+                                    let rec_on = self.snap.recording_shortcut;
+                                    let rec_hover = if rec_on {
+                                        "Avbryt inspelning (slänger steg) — säg 'spara som snabbkommando <namn>' för att spara"
+                                    } else {
+                                        "Spela in snabbkommando (visa Sol hur du gör)"
+                                    };
+                                    let rec_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(if rec_on { "● Rec" } else { "Rec" })
+                                                    .color(if rec_on { egui::Color32::from_rgb(255, 240, 240) } else { TEXT_SECONDARY })
+                                                    .size(10.0),
+                                            )
+                                            .fill(if rec_on { egui::Color32::from_rgb(172, 48, 48) } else { BG_CONTROL })
+                                            .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .min_size(egui::vec2(38.0, 19.0)),
+                                        )
+                                        .on_hover_text(rec_hover);
+                                    over_control |= rec_btn.hovered() || rec_btn.is_pointer_button_down_on();
+                                    if rec_btn.clicked() {
+                                        let act = if rec_on { "cancel_record" } else { "start_record" };
+                                        post_daemon_json(
+                                            &self.workspace_root,
+                                            "/api/shortcuts",
+                                            serde_json::json!({ "action": act }),
+                                        );
+                                    }
+
+                                    // 1-Click Push-to-Talk (`Ctrl+Space`) toggle button!
+                                    let ptt_on = self.snap.ptt_enabled;
+                                    let ptt_live = self.snap.ptt_active;
+                                    let (ptt_lbl, ptt_bg, ptt_fg) = if ptt_live {
+                                        ("PTT LIVE", ACCENT_LISTEN, egui::Color32::from_rgb(16, 18, 22))
+                                    } else if ptt_on {
+                                        ("PTT ON", ACCENT_WORK, egui::Color32::from_rgb(16, 18, 22))
+                                    } else {
+                                        ("PTT", BG_CONTROL, TEXT_SECONDARY)
+                                    };
+                                    let ptt_btn = ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new(ptt_lbl).color(ptt_fg).size(10.0))
+                                                .fill(ptt_bg)
+                                                .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                                .corner_radius(egui::CornerRadius::same(6))
+                                                .min_size(egui::vec2(48.0, 19.0)),
+                                        )
+                                        .on_hover_text("Push-to-Talk (håll Ctrl+Space för att prata)");
+                                    over_control |= ptt_btn.hovered() || ptt_btn.is_pointer_button_down_on();
+                                    if ptt_btn.clicked() {
+                                        let next = !ptt_on;
+                                        if let Ok(mut g) = self.live_sync.lock() {
+                                            g.ptt_enabled = next;
+                                        }
+                                        post_daemon_json(
+                                            &self.workspace_root,
+                                            "/api/ptt",
+                                            serde_json::json!({ "enabled": next }),
+                                        );
                                     }
                                 });
                             });

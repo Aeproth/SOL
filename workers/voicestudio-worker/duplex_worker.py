@@ -110,7 +110,9 @@ class DuplexSession:
         self.recv_task: Optional[asyncio.Task] = None
         self.keepalive_task: Optional[asyncio.Task] = None
         self.audio_tx_task: Optional[asyncio.Task] = None
+        self.video_tx_task: Optional[asyncio.Task] = None
         self.audio_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+        self.video_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=2)
         self.last_audio_sent: float = 0.0
         self.running: bool = False
         self.opus_writer: Any = None
@@ -118,17 +120,19 @@ class DuplexSession:
 
     async def stop(self) -> None:
         self.running = False
-        for t in (self.audio_tx_task, self.keepalive_task, self.recv_task):
+        for t in (self.video_tx_task, self.audio_tx_task, self.keepalive_task, self.recv_task):
             if t and not t.done():
                 t.cancel()
+        self.video_tx_task = None
         self.audio_tx_task = None
         self.keepalive_task = None
         self.recv_task = None
-        while not self.audio_queue.empty():
-            try:
-                self.audio_queue.get_nowait()
-            except Exception:
-                break
+        for q in (self.audio_queue, self.video_queue):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except Exception:
+                    break
         if self.ws is not None:
             try:
                 if self.backend == "gemini_live":
@@ -263,8 +267,22 @@ class DuplexSession:
         emit({"event": "ready", "backend": "gemini_live", "model": model, "interaction_id": iid})
         self.recv_task = asyncio.create_task(self._gemini_recv_loop())
         self.audio_tx_task = asyncio.create_task(self._audio_tx_loop())
+        self.video_tx_task = asyncio.create_task(self._video_tx_loop())
         if "duplex" in model.lower():
             self.keepalive_task = asyncio.create_task(self._duplex_keepalive_loop())
+
+    async def _video_tx_loop(self) -> None:
+        try:
+            while self.running and self.ws is not None:
+                jpeg_b64 = await self.video_queue.get()
+                if not self.running or self.ws is None:
+                    break
+                try:
+                    await self.send_image(jpeg_b64)
+                except Exception as e:
+                    emit({"event": "status", "status": f"video_frame_dropped: {e}"})
+        except asyncio.CancelledError:
+            pass
 
     async def _audio_tx_loop(self) -> None:
         try:
@@ -403,6 +421,33 @@ class DuplexSession:
                 timeout=3.0,
             )
 
+    def enqueue_image(self, jpeg_b64: str) -> None:
+        if not self.running or self.ws is None or self.backend != "gemini_live" or not jpeg_b64:
+            return
+        if self.video_queue.full():
+            try:
+                self.video_queue.get_nowait()  # Drop stale screen frame on WS backpressure so stdin never stalls!
+            except Exception:
+                pass
+        try:
+            self.video_queue.put_nowait(jpeg_b64)
+        except Exception:
+            pass
+
+    async def send_image(self, jpeg_b64: str) -> None:
+        if not self.running or self.ws is None or self.backend != "gemini_live" or not jpeg_b64:
+            return
+        # Live Interactions WebSocket wire event for continuous 1 FPS screen/camera frames
+        # (supported on BOTH `gemini-live-1` and `gemini-live-duplex-1`!).
+        await asyncio.wait_for(
+            self.ws.send(json.dumps({
+                "event_type": "input.video.append",
+                "data": jpeg_b64,
+                "mime_type": "image/jpeg",
+            })),
+            timeout=2.5,
+        )
+
     async def send_tool_result(self, call_id: str, name: str, result: str, is_error: bool = False) -> None:
         if not self.running or self.ws is None or self.backend != "gemini_live":
             return
@@ -443,6 +488,8 @@ async def main() -> None:
                 await session.start(req)
             elif cmd == "audio":
                 session.enqueue_audio(req.get("pcm16_b64", ""))
+            elif cmd == "image":
+                session.enqueue_image(req.get("jpeg_b64", ""))
             elif cmd == "text":
                 await session.send_text(req.get("text", ""), bool(req.get("immediate", True)))
             elif cmd == "tool_result":

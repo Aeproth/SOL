@@ -27,6 +27,39 @@ pub struct UiaScanReport {
     pub has_password_field: bool,
 }
 
+impl UiaScanReport {
+    /// Compact one-line-per-control representation for LLM/agent consumption.
+    pub fn format_compact(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        for c in &self.controls {
+            let line = format!("[{}] {} \"{}\" @({},{})\n", c.id, c.control_type, c.name, c.x, c.y);
+            if out.len() + line.len() > max_chars {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
+/// Shared persistent STA UIA worker so Discord/Claude/Antigravity/Shortcuts never spawn extra COM threads.
+pub fn scan_foreground_quick(max_depth: usize, max_items: usize) -> Result<UiaScanReport> {
+    static SHARED_UIA: std::sync::OnceLock<OpenSkyUiaClient> = std::sync::OnceLock::new();
+    let client = SHARED_UIA.get_or_init(|| OpenSkyUiaClient::spawn(250));
+    let mut rep = client.scan_foreground(max_depth, max_items)?;
+    if rep.controls.len() <= 2 && !rep.fell_back_to_visual {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !fg.0.is_null() {
+            let _ = client.wake_electron(fg.0 as isize);
+            std::thread::sleep(Duration::from_millis(60));
+            if let Ok(r2) = client.scan_foreground(max_depth, max_items) {
+                rep = r2;
+            }
+        }
+    }
+    Ok(rep)
+}
+
 enum UiaRequest {
     ScanForeground {
         max_depth: usize,

@@ -27,7 +27,7 @@ impl TwoStageVad {
     pub fn new(sample_rate: u32, silence_cmd_ms: u64, silence_sentence_ms: u64, hesitation_ms: u64) -> Self {
         Self {
             sample_rate,
-            // Calibrated for quiet HD Audio mics (-43.6 dBFS RMS / -22.2 dBFS peak)
+            // Calibrated for quiet HD Audio mic (-43.6 dBFS RMS) with post-AEC3 +6 dB linear boost
             energy_thresh: 0.0045,
             onset_ms: 80,
             silence_cmd_ms,
