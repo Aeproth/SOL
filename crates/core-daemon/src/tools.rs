@@ -133,6 +133,7 @@ pub struct SolAgentRuntime {
     pub pending_discord_draft: Mutex<Option<PendingDiscordDraft>>,
     pub next_ui_state_id: AtomicU64,
     pub last_ui_obs: Mutex<Option<ObservedUiState>>,
+    pub last_screen_jpeg: Mutex<Option<String>>,
 }
 
 impl SolAgentRuntime {
@@ -177,6 +178,7 @@ impl SolAgentRuntime {
             pending_discord_draft: Mutex::new(None),
             next_ui_state_id: AtomicU64::new(1),
             last_ui_obs: Mutex::new(None),
+            last_screen_jpeg: Mutex::new(None),
         }
     }
 
@@ -215,7 +217,7 @@ impl SolAgentRuntime {
             "top_left" => (px + 24, py + 24, "övre vänstra hörnet"),
             "bottom_right" => (px + (pw - 432).max(16), py + (ph - 290).max(16), "nedre högra hörnet"),
             "bottom_left" => (px + 24, py + (ph - 290).max(16), "nedre vänstra hörnet"),
-            "top_right" => (px + (pw - 432).max(16), py + 24, "övre högra hörnet"),
+            "first_screen" | "top_right" => (px + (pw - 432).max(16), py + 24, "första skärmen (övre högra hörnet)"),
             _ => {
                 if let Some(m2) = secondary {
                     (m2.x + 24, m2.y + 24, "andra skärmen")
@@ -248,6 +250,24 @@ impl SolAgentRuntime {
             obj.insert("target_pos".into(), serde_json::json!([x, y]));
         }
         format!("Flyttade Sol-fönstret till {desc} ({x}, {y})")
+    }
+
+    /// Clean self-shutdown: signals `sol ui` to close cleanly, then exits `sol run` after 450 ms so final ack/HTTP flushes.
+    pub fn trigger_self_shutdown(&self, msg: &str) {
+        let mut guard = self.pwa_state.ui_state.write();
+        if !guard.is_object() {
+            *guard = serde_json::json!({});
+        }
+        if let Some(obj) = guard.as_object_mut() {
+            obj.insert("shutdown".into(), serde_json::json!(true));
+            obj.insert("status_line".into(), serde_json::json!("Sol — Stänger av..."));
+            obj.insert("last_reply".into(), serde_json::json!(msg));
+        }
+        drop(guard);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(450));
+            std::process::exit(0);
+        });
     }
 
     pub fn set_ui_status(&self, state: &str, status_line: &str, last_reply: &str) {
@@ -421,9 +441,9 @@ impl SolAgentRuntime {
     }
 
     /// Inspect live screen: OpenSky-UIA controls first (OpenUltron privacy & token rule),
-    /// blocks JPEG capture over password fields/managers, and skips redundant screenshots when UIA text suffices!
-    pub async fn inspect_screen_live(&self, include_vision_vlm: bool) -> Result<(String, Option<String>)> {
-        self.set_ui_status("working", "Sol — Läser skärm...", "Skannar OpenSky-UIA...");
+    /// blocks JPEG capture over password fields/managers, maps all monitors (Skärm 1 & 2), and includes UIA @(x,y) centers!
+    pub async fn inspect_screen_live(&self, include_vision_vlm: bool, screen: usize) -> Result<(String, Option<String>)> {
+        self.set_ui_status("working", "Sol — Läser skärm...", "Skannar skärmar & OpenSky-UIA...");
         let fg = active_window_context();
         let fg_low = fg.title.to_lowercase();
         let mut has_pw_field = fg_low.contains("1password")
@@ -432,14 +452,35 @@ impl SolAgentRuntime {
             || fg_low.contains("lösenord")
             || fg_low.contains("password");
 
+        let mons = os_navigator::enumerate_monitors();
+        let mut ordered_mons = mons.clone();
+        ordered_mons.sort_by_key(|m| if m.is_primary { 0 } else { 1 });
+        let mon_summary: Vec<String> = ordered_mons
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    "Skärm {}{}: {}x{} @({},{})",
+                    i + 1,
+                    if m.is_primary { " (primär)" } else { "" },
+                    m.width,
+                    m.height,
+                    m.x,
+                    m.y
+                )
+            })
+            .collect();
+
         let wins = enumerate_visible_windows();
         let win_titles: Vec<String> = wins
             .iter()
             .filter(|w| !w.title.trim().is_empty() && w.title != "Sol")
-            .take(10)
-            .map(|w| w.title.clone())
+            .take(12)
+            .map(|w| {
+                let sidx = os_navigator::monitor_index_for_point(w.x + w.width / 2, w.y + w.height / 2, &mons);
+                format!("[Skärm {sidx}] {}", w.title)
+            })
             .collect();
-        // Also check ALL visible non-foreground windows (not truncated `.take(10)`) for password managers
         if !has_pw_field {
             has_pw_field = wins.iter().any(|w| {
                 let l = w.title.to_lowercase();
@@ -466,8 +507,14 @@ impl SolAgentRuntime {
                     let ctrls: Vec<String> = rep
                         .controls
                         .iter()
-                        .take(12)
-                        .map(|c| format!("{} [{}]", c.name, c.control_type))
+                        .take(16)
+                        .map(|c| {
+                            if c.width > 0 && c.height > 0 {
+                                format!("{} [{}] @({},{})", c.name, c.control_type, c.x + c.width / 2, c.y + c.height / 2)
+                            } else {
+                                format!("{} [{}]", c.name, c.control_type)
+                            }
+                        })
                         .collect();
                     format!(
                         "Aktivt fönster (UIA {:.0} ms): '{}' | Kontroller: {}",
@@ -488,8 +535,8 @@ impl SolAgentRuntime {
         if has_pw_field {
             cap_note = " | [PRIVACY] Lösenordsfält upptäckt — skärmdump blockerad (endast UIA-text).".into();
         } else if include_vision_vlm {
-            if let Ok((jpeg, w, h, cap_ms)) = capture_primary_screen_jpeg(768) {
-                cap_note = format!(" | Skärmbild ({w}x{h} JPEG, {cap_ms:.0} ms)");
+            if let Ok((jpeg, w, h, cap_ms, mon_lbl)) = os_navigator::capture_monitor_jpeg(screen, 768) {
+                cap_note = format!(" | Skärmbild {mon_lbl} ({w}x{h} JPEG, {cap_ms:.0} ms)");
                 jpeg_b64 = Some(B64.encode(&jpeg));
             }
         } else if fell_back || uia_ctrl_count < 4 {
@@ -505,7 +552,12 @@ impl SolAgentRuntime {
         });
 
         Ok((
-            format!("[noca_state_id=#{state_id}] {uia_summary} | Öppna fönster: [{}]{cap_note}", win_titles.join(" ; ")),
+            format!(
+                "[noca_state_id=#{state_id}] Skärmar ({}): [{}] | {uia_summary} | Öppna fönster: [{}]{cap_note}",
+                mon_summary.len(),
+                mon_summary.join(" ; "),
+                win_titles.join(" ; ")
+            ),
             jpeg_b64,
         ))
     }
@@ -984,11 +1036,12 @@ impl SolAgentRuntime {
                 "type": "function",
                 "function": {
                     "name": "inspect_screen",
-                    "description": "Read active window title, OpenSky-UIA controls, open apps, and optional screenshot (blocks password fields).",
+                    "description": "Read all monitors (Screen 1 & Screen 2), open windows with monitor tags, OpenSky-UIA controls with @(x,y) click coords, and capture JPEG screenshot of screen 1, 2, or 0 (active).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "include_vision": { "type": "boolean" }
+                            "include_vision": { "type": "boolean" },
+                            "screen": { "type": "integer", "description": "0=active monitor, 1=primary/first monitor, 2=secondary/second monitor" }
                         }
                     }
                 }
@@ -1044,13 +1097,14 @@ impl SolAgentRuntime {
                 "type": "function",
                 "function": {
                     "name": "window_control",
-                    "description": "Focus, close, move to TV, list open Windows windows, or move Sol's own overlay window out of the way (action='move_sol', target='second_screen'|'top_left'|'top_right'|'bottom_right'|'away').",
+                    "description": "Focus, close, move any app to screen 1 or 2 (action='move_to_screen', screen=1|2), move Sol's overlay (action='move_sol'), shut down Sol cleanly (action='shutdown_sol'), or list windows.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["focus", "close", "move_to_tv", "move_sol", "list"] },
+                            "action": { "type": "string", "enum": ["focus", "close", "move_to_screen", "move_to_tv", "move_sol", "shutdown_sol", "list"] },
                             "title": { "type": "string" },
-                            "target": { "type": "string", "enum": ["second_screen", "top_left", "top_right", "bottom_right", "bottom_left", "away"] }
+                            "screen": { "type": "integer", "description": "1=first/primary monitor, 2=second monitor" },
+                            "target": { "type": "string", "enum": ["first_screen", "second_screen", "top_left", "top_right", "bottom_right", "bottom_left", "away"] }
                         },
                         "required": ["action"]
                     }
@@ -1060,14 +1114,20 @@ impl SolAgentRuntime {
                 "type": "function",
                 "function": {
                     "name": "ui_interact",
-                    "description": "Interact with active Windows UI: type_text (Observe-Act-Verify in Notepad/editors), click_element, click_xy, or hotkey.",
+                    "description": "Fast Windows UI control (auto-focuses target_app if set): type_text, click_element, click_xy, hotkey, or batch (run multiple steps in 1 call for 5x speed!).",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["type_text", "click_element", "click_xy", "hotkey"] },
+                            "action": { "type": "string", "enum": ["type_text", "click_element", "click_xy", "hotkey", "batch"] },
+                            "target_app": { "type": "string", "description": "Optional window title to focus first before acting" },
                             "text": { "type": "string" },
                             "x": { "type": "integer" },
-                            "y": { "type": "integer" }
+                            "y": { "type": "integer" },
+                            "steps": {
+                                "type": "array",
+                                "description": "For action='batch': ordered list of {action, title?, text?, x?, y?, ms?} executed sequentially in 1 roundtrip",
+                                "items": { "type": "object" }
+                            }
                         },
                         "required": ["action"]
                     }
@@ -1284,7 +1344,12 @@ impl SolAgentRuntime {
             add("show_screen_hint");
             add("inspect_screen");
         }
-        if Self::is_screen_vision_query(&low) || low.contains("skärmen") {
+        if Self::is_screen_vision_query(&low)
+            || low.contains("skärmen")
+            || low.contains("skärm ")
+            || low.contains("screen")
+            || low.contains("monitor")
+        {
             add("inspect_screen");
             add("window_control");
             add("show_screen_hint");
@@ -1303,7 +1368,7 @@ impl SolAgentRuntime {
             add("web_reach");
             add("browser_agent");
         }
-        if ["öppna", "stäng", "byt till", "fokusera", "skriv ", "klicka", "tryck ", "kalkylator", "notepad", "anteckningar", "spotify", "paint", "explorer", "fönster", "flytta", "andra skärmen", "ivägen", "i vägen", "fliken", "open ", "close ", "type ", "click ", "move ", "second screen", "in my game", "out of the way"]
+        if ["öppna", "stäng", "avsluta", "byt till", "fokusera", "skriv ", "klicka", "tryck ", "kalkylator", "notepad", "anteckningar", "spotify", "paint", "explorer", "fönster", "flytta", "första skärmen", "andra skärmen", "skärm 1", "skärm 2", "ivägen", "i vägen", "fliken", "open ", "close ", "shut down", "turn off", "type ", "click ", "move ", "first screen", "second screen", "in my game", "out of the way"]
             .iter()
             .any(|k| low.contains(k))
         {
@@ -1619,7 +1684,11 @@ impl SolAgentRuntime {
         let res: Result<String> = match name {
             "inspect_screen" => {
                 let vis = args["include_vision"].as_bool().unwrap_or(true);
-                self.inspect_screen_live(vis).await.map(|(txt, _)| txt)
+                let screen = args["screen"].as_u64().unwrap_or(0) as usize;
+                self.inspect_screen_live(vis, screen).await.map(|(txt, b64)| {
+                    *self.last_screen_jpeg.lock() = b64;
+                    txt
+                })
             }
             "show_screen_hint" => {
                 let title = args["title"].as_str().unwrap_or("Sol-tips").trim().to_string();
@@ -1677,17 +1746,34 @@ impl SolAgentRuntime {
                 match act {
                     "focus" => focus_window_by_title(title),
                     "close" => close_window_by_title(title),
+                    "move_to_screen" => {
+                        let screen_num = args["screen"].as_u64().unwrap_or(2).clamp(1, 4) as usize;
+                        let t_owned = title.to_string();
+                        tokio::task::spawn_blocking(move || {
+                            os_navigator::move_window_by_title_to_screen(&t_owned, screen_num)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("move_to_screen join error: {e}")))
+                    }
                     "move_to_tv" => self.ladder.lock().move_app_to_secondary_or_tv(title),
                     "move_sol" => {
                         let tgt = args["target"].as_str().unwrap_or("away");
                         Ok(self.request_sol_window_move(tgt))
                     }
+                    "shutdown_sol" => {
+                        self.trigger_self_shutdown("Shutting down.");
+                        Ok("Stänger av Sol (sol ui + sol run) nu.".to_string())
+                    }
                     _ => {
+                        let mons = os_navigator::enumerate_monitors();
                         let list: Vec<String> = enumerate_visible_windows()
                             .into_iter()
                             .filter(|w| !w.title.trim().is_empty())
                             .take(15)
-                            .map(|w| w.title)
+                            .map(|w| {
+                                let sidx = os_navigator::monitor_index_for_point(w.x + w.width / 2, w.y + w.height / 2, &mons);
+                                format!("[Skärm {sidx}] {}", w.title)
+                            })
                             .collect();
                         Ok(format!("Öppna fönster: {}", list.join(" | ")))
                     }
@@ -1696,7 +1782,15 @@ impl SolAgentRuntime {
             "ui_interact" => {
                 let act = args["action"].as_str().unwrap_or("type_text");
                 let text = args["text"].as_str().unwrap_or("");
-                let target_app = args["target_app"].as_str().unwrap_or("").to_lowercase();
+                let target_app_raw = args["target_app"].as_str().unwrap_or("").trim();
+                let target_app = target_app_raw.to_lowercase();
+                if !target_app_raw.is_empty() {
+                    let cur = active_window_context();
+                    if !cur.title.to_lowercase().contains(&target_app) {
+                        let _ = focus_window_by_title(target_app_raw);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
                 // NVIDIA NOCA v0.0.2 "Reconcile Instead of Replay": verify foreground window vs last observed state_id & freshness (<30s)
                 let fg_now = active_window_context();
                 let noca_tag = if let Some(obs) = self.last_ui_obs.lock().clone() {
@@ -1714,6 +1808,62 @@ impl SolAgentRuntime {
                     String::new()
                 };
                 match act {
+                    "batch" => {
+                        let steps = args["steps"].as_array().cloned().unwrap_or_default();
+                        let mut log = Vec::new();
+                        for step in steps.into_iter().take(12) {
+                            if self.panic_stop_flag.load(Ordering::Acquire) {
+                                log.push("aborted:panic_stop".into());
+                                break;
+                            }
+                            let sa = step["action"].as_str().unwrap_or("");
+                            let st = step["text"].as_str().unwrap_or("");
+                            match sa {
+                                "focus" => {
+                                    let title = step["title"].as_str().unwrap_or(st);
+                                    let r = focus_window_by_title(title).unwrap_or_else(|e| format!("err:{e}"));
+                                    log.push(r);
+                                }
+                                "click_xy" => {
+                                    let x = step["x"].as_i64().unwrap_or(0) as i32;
+                                    let y = step["y"].as_i64().unwrap_or(0) as i32;
+                                    let r = click_at(x, y, false).unwrap_or_else(|e| format!("err:{e}"));
+                                    log.push(r);
+                                }
+                                "click_element" => {
+                                    let r = match self.ladder.lock().uia.invoke_by_name(st) {
+                                        Ok((true, ms)) => format!("clicked '{st}' ({ms:.0}ms)"),
+                                        Ok((false, _)) => format!("missing '{st}'"),
+                                        Err(e) => format!("err:{e}"),
+                                    };
+                                    log.push(r);
+                                }
+                                "type_text" => {
+                                    let owned = st.to_string();
+                                    let r = tokio::task::spawn_blocking(move || {
+                                        type_unicode_text(&owned).map(|n| format!("typed {n} chars"))
+                                    })
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .unwrap_or_else(|| "err:type".into());
+                                    log.push(r);
+                                }
+                                "hotkey" => {
+                                    let r = send_hotkey(st).unwrap_or_else(|e| format!("err:{e}"));
+                                    log.push(r);
+                                }
+                                "sleep_ms" => {
+                                    let ms = step["ms"].as_u64().unwrap_or(100).clamp(10, 2000);
+                                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                                    log.push(format!("slept {ms}ms"));
+                                }
+                                _ => {}
+                            }
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                        }
+                        Ok(format!("Batch ({} steg): {}{noca_tag}", log.len(), log.join(" -> ")))
+                    }
                     "type_text" => {
                         let fg = fg_now;
                         let low_t = fg.title.to_lowercase();
@@ -2170,6 +2320,31 @@ impl SolAgentRuntime {
                         tts_first_audio_ms: tts_ms,
                         total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
                         sentences_spoken: 1,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
+                InstantCommand::ShutdownSol => {
+                    let msg = match lang {
+                        Language::English => "Shutting down.".to_string(),
+                        Language::Swedish => "Stänger av nu.".to_string(),
+                    };
+                    self.trigger_self_shutdown(&msg);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: None,
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: 0.0,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 0,
                         tool_schemas_sent: 0,
                         prompt_chars: 0,
                         model_used: "rust-fast-path-l0".into(),
@@ -2737,7 +2912,24 @@ impl SolAgentRuntime {
                     || low_q.contains("playing")
                     || low_q.contains("look like")
                     || low_q.contains("explain");
-                let (txt, img) = self.inspect_screen_live(want_vis).await?;
+                let target_screen = if low_q.contains("andra skärmen")
+                    || low_q.contains("second screen")
+                    || low_q.contains("skärm 2")
+                    || low_q.contains("screen 2")
+                    || low_q.contains("other screen")
+                {
+                    2
+                } else if low_q.contains("första skärmen")
+                    || low_q.contains("first screen")
+                    || low_q.contains("primary screen")
+                    || low_q.contains("skärm 1")
+                    || low_q.contains("screen 1")
+                {
+                    1
+                } else {
+                    0
+                };
+                let (txt, img) = self.inspect_screen_live(want_vis, target_screen).await?;
                 drop(_early_guard);
                 let vis_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
                 println!("[tool] inspect_screen ({vis_ms:.1} ms) -> {txt}");
@@ -3154,11 +3346,7 @@ impl SolAgentRuntime {
                                     let mut extra_vision_b64: Option<String> = None;
                                     if fname == "inspect_screen" {
                                         screen_context_used = true;
-                                        if fargs["include_vision"].as_bool().unwrap_or(true)
-                                            && let Ok((_, Some(b64))) = self.inspect_screen_live(true).await
-                                        {
-                                            extra_vision_b64 = Some(b64);
-                                        }
+                                        extra_vision_b64 = self.last_screen_jpeg.lock().take();
                                     }
                                     let model_content = if Self::is_external_untrusted_tool(fname) {
                                         tainted_by_external_data = true;

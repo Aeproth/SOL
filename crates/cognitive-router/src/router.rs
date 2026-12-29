@@ -888,6 +888,10 @@ impl CognitiveRouter {
                     Language::Swedish => "Flyttad.".into(),
                 },
                 InstantCommand::StopSpeaking => String::new(),
+                InstantCommand::ShutdownSol => match lang {
+                    Language::English => "Shutting down.".into(),
+                    Language::Swedish => "Stänger av nu.".into(),
+                },
                 InstantCommand::SwitchLanguage(l) => {
                     eff_lang = *l;
                     if speaker.is_owner()

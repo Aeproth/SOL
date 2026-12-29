@@ -65,6 +65,7 @@ struct LiveUiSnapshot {
     daemon_online: bool,
     move_seq: u64,
     target_pos: Option<[i32; 2]>,
+    shutdown: bool,
 }
 
 impl Default for LiveUiSnapshot {
@@ -85,6 +86,7 @@ impl Default for LiveUiSnapshot {
             daemon_online: false,
             move_seq: 0,
             target_pos: None,
+            shutdown: false,
         }
     }
 }
@@ -267,6 +269,9 @@ impl SolDynamicIslandApp {
                             {
                                 g.move_seq = ms;
                                 g.target_pos = Some([tx as i32, ty as i32]);
+                            }
+                            if v["shutdown"].as_bool() == Some(true) {
+                                g.shutdown = true;
                             }
                             is_active = g.streaming || !matches!(g.state, UiPillState::Idle);
                         }
@@ -615,6 +620,10 @@ impl eframe::App for SolDynamicIslandApp {
         let ppp = ctx.pixels_per_point();
         if let Ok(s) = self.live_sync.lock() {
             self.snap = s.clone();
+        }
+        if self.snap.shutdown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
 
         // Position ONCE at saved physical pixels (top-right corner by default, never fighting mouse drags!)

@@ -36,6 +36,7 @@ pub enum InstantCommand {
     SwitchResponseMode(ResponseMode),
     GlobalPanicStop,
     StopSpeaking,
+    ShutdownSol,
 }
 
 /// UTF-8-safe case-insensitive span search returning exact char-boundary `(start, end)` byte offsets in `haystack`.
@@ -441,6 +442,23 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         }
     }
 
+    // Explicit Self-Shutdown (<1 ms, guarded against questions like "hur stänger man av Sol?")
+    if !is_question
+        && word_count <= 9
+        && (low.contains("stäng av dig")
+            || low.contains("stäng av sol")
+            || low.contains("avsluta sol")
+            || low.contains("avsluta dig")
+            || low.contains("shut yourself down")
+            || low.contains("shut down sol")
+            || low.contains("turn yourself off")
+            || low.contains("turn off sol")
+            || low.contains("exit sol")
+            || low.contains("close yourself"))
+    {
+        return Some(InstantCommand::ShutdownSol);
+    }
+
     // Instant Sol Overlay Move (<1 ms, 0 LLM tokens) when user asks Sol to get out of the way / move screens
     if !is_question
         && word_count <= 14
@@ -454,12 +472,17 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
             || low.contains("in the way")
             || low.contains("in my game")
             || low.contains("out of the way")
+            || low.contains("första skärmen")
+            || low.contains("first screen")
+            || low.contains("primary screen")
             || low.contains("andra skärmen")
             || low.contains("second screen")
             || low.contains("other screen"))
     {
         let target = if low.contains("andra skärmen") || low.contains("second screen") || low.contains("other screen") {
             "second_screen"
+        } else if low.contains("första skärmen") || low.contains("first screen") || low.contains("primary screen") {
+            "first_screen"
         } else if low.contains("vänster") || low.contains("left") {
             "top_left"
         } else if low.contains("höger") || low.contains("right") {

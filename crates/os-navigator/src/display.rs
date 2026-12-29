@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sol_types::ActiveWindowContext;
 use windows::core::{BOOL, PCWSTR};
@@ -158,6 +158,63 @@ pub fn active_window_context() -> ActiveWindowContext {
             is_voice_call_active: is_call,
         }
     }
+}
+
+/// Returns 1-based logical monitor index (`1` = primary, `2+` = secondary) containing `(x, y)`.
+pub fn monitor_index_for_point(x: i32, y: i32, monitors: &[MonitorInfo]) -> usize {
+    let mut ordered: Vec<&MonitorInfo> = monitors.iter().collect();
+    ordered.sort_by_key(|m| if m.is_primary { 0 } else { 1 });
+    for (idx, m) in ordered.iter().enumerate() {
+        if x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height {
+            return idx + 1;
+        }
+    }
+    1
+}
+
+/// Move any open window matching `title_query` onto Monitor `1` (primary) or `2` (secondary), preserving size cleanly.
+pub fn move_window_by_title_to_screen(title_query: &str, screen_num: usize) -> Result<String> {
+    let mons = enumerate_monitors();
+    let mut ordered: Vec<&MonitorInfo> = mons.iter().collect();
+    ordered.sort_by_key(|m| if m.is_primary { 0 } else { 1 });
+    let target = ordered
+        .get(screen_num.saturating_sub(1))
+        .or_else(|| ordered.first())
+        .context("Hittade ingen aktiv skärm")?;
+
+    let q = title_query.trim().to_lowercase();
+    let wins = enumerate_visible_windows();
+    let win = if q.is_empty() {
+        let fg = active_window_context();
+        wins.into_iter().find(|w| w.hwnd == fg.hwnd)
+    } else {
+        wins.into_iter()
+            .find(|w| w.title.to_lowercase().contains(&q) && w.title != "Sol")
+    }
+    .context(format!("Hittade inget öppet fönster som matchar '{title_query}'"))?;
+
+    let h = HWND(win.hwnd as *mut core::ffi::c_void);
+    let w_clamped = win.width.clamp(480, target.width);
+    let h_clamped = win.height.clamp(320, target.height);
+    let nx = target.x + ((target.width - w_clamped) / 2).max(0);
+    let ny = target.y + ((target.height - h_clamped) / 2).max(0);
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        SetWindowPos(
+            h,
+            None,
+            nx,
+            ny,
+            w_clamped,
+            h_clamped,
+            SWP_NOZORDER | SWP_SHOWWINDOW,
+        )?;
+    }
+    let _ = force_foreground_window(h);
+    Ok(format!(
+        "Flyttade '{}' till Skärm {} ({}x{} @ {},{})",
+        win.title, screen_num, target.width, target.height, target.x, target.y
+    ))
 }
 
 /// Move any window (e.g., VLC) directly onto a target monitor/TV via Win32 `SetWindowPos` (<5 ms, #403)
@@ -760,20 +817,56 @@ pub fn send_hotkey(combo: &str) -> Result<String> {
     Ok(format!("Skickade kortkommando '{combo}'"))
 }
 
-/// Fast native Win32 GDI Primary Screen Capture downscaled to compact JPEG for `qwen3-vl:2b-instruct` (<25 ms!)
-pub fn capture_primary_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, f64)> {
+/// Fast native Win32 GDI capture of Monitor `1` (primary), `2` (secondary), or `0` (active foreground window's monitor) (<25 ms!).
+pub fn capture_monitor_jpeg(screen_index: usize, max_width: u32) -> Result<(Vec<u8>, u32, u32, f64, String)> {
     let t0 = std::time::Instant::now();
-    unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        if width <= 0 || height <= 0 {
-            anyhow::bail!("Invalid screen dimensions {width}x{height}");
+    let mons = enumerate_monitors();
+    let mut ordered: Vec<&MonitorInfo> = mons.iter().collect();
+    ordered.sort_by_key(|m| if m.is_primary { 0 } else { 1 });
+
+    let chosen_idx = if screen_index == 0 {
+        let fg = active_window_context();
+        let wins = enumerate_visible_windows();
+        if let Some(w) = wins.iter().find(|w| w.hwnd == fg.hwnd) {
+            monitor_index_for_point(w.x + w.width / 2, w.y + w.height / 2, &mons)
+        } else {
+            1
         }
+    } else {
+        screen_index
+    };
+
+    let (src_x, src_y, width, height, label) = if let Some(m) = ordered.get(chosen_idx.saturating_sub(1)).or_else(|| ordered.first()) {
+        let lbl = format!(
+            "Skärm {} ({}x{}{})",
+            chosen_idx.clamp(1, ordered.len().max(1)),
+            m.width,
+            m.height,
+            if m.is_primary { ", primär" } else { "" }
+        );
+        (m.x, m.y, m.width, m.height, lbl)
+    } else {
+        unsafe {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+                "Skärm 1".to_string(),
+            )
+        }
+    };
+
+    if width <= 0 || height <= 0 {
+        anyhow::bail!("Invalid screen dimensions {width}x{height}");
+    }
+
+    unsafe {
         let hdc_screen = GetDC(None);
         let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
         let hbm = CreateCompatibleBitmap(hdc_screen, width, height);
         let old = SelectObject(hdc_mem, hbm.into());
-        let _ = BitBlt(hdc_mem, 0, 0, width, height, Some(hdc_screen), 0, 0, SRCCOPY);
+        let _ = BitBlt(hdc_mem, 0, 0, width, height, Some(hdc_screen), src_x, src_y, SRCCOPY);
 
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -802,7 +895,6 @@ pub fn capture_primary_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32,
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
 
-        // Fast nearest-neighbor downscale + BGRA -> RGB conversion for ultra-low latency
         let dst_w = (width as u32).min(max_width);
         let dst_h = ((height as u64 * dst_w as u64) / width as u64).max(1) as u32;
         let mut rgb = vec![0u8; (dst_w * dst_h * 3) as usize];
@@ -821,8 +913,14 @@ pub fn capture_primary_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32,
         let mut jpeg = Vec::with_capacity(64 * 1024);
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75);
         enc.encode(&rgb, dst_w, dst_h, image::ExtendedColorType::Rgb8)?;
-        Ok((jpeg, dst_w, dst_h, t0.elapsed().as_secs_f64() * 1000.0))
+        Ok((jpeg, dst_w, dst_h, t0.elapsed().as_secs_f64() * 1000.0, label))
     }
+}
+
+/// Fast native Win32 GDI Primary Screen Capture downscaled to compact JPEG (<25 ms!)
+pub fn capture_primary_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, f64)> {
+    let (jpeg, w, h, ms, _) = capture_monitor_jpeg(1, max_width)?;
+    Ok((jpeg, w, h, ms))
 }
 
 #[cfg(test)]
@@ -834,5 +932,15 @@ mod security_tests {
         assert!(launch_any_windows_app("x&calc.exe").is_err());
         assert!(launch_any_windows_app("foo | powershell -c id").is_err());
         assert!(launch_any_windows_app("bad\"&whoami").is_err());
+    }
+
+    #[test]
+    fn monitor_index_maps_primary_and_secondary_points() {
+        let mons = vec![
+            MonitorInfo { index: 1, device_name: "DP1".into(), is_primary: true, x: 0, y: 0, width: 2560, height: 1440 },
+            MonitorInfo { index: 2, device_name: "DP2".into(), is_primary: false, x: 2560, y: -219, width: 1920, height: 1080 },
+        ];
+        assert_eq!(monitor_index_for_point(100, 100, &mons), 1);
+        assert_eq!(monitor_index_for_point(2700, 50, &mons), 2);
     }
 }
