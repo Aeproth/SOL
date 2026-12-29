@@ -53,6 +53,7 @@ pub struct CognitiveRouter {
     semantic_cache: DashMap<String, CachedReply>,
     http: Client,
     pub memory: Arc<SolMemoryStore>,
+    pub scheduler: Arc<crate::ModelScheduler>,
     workspace_root: PathBuf,
     gemini_api_key: RwLock<Option<String>>,
     detected_ram_gb: u64,
@@ -107,6 +108,9 @@ impl CognitiveRouter {
             })
             .unwrap_or_default();
 
+        let is_cloud = config.router.prefer_cloud_brain && gemini_api_key.is_some();
+        let scheduler = crate::ModelScheduler::new(if is_cloud { 4 } else { 1 }, if is_cloud { 0 } else { 20 });
+
         Ok(Self {
             config: RwLock::new(config),
             persona_cfg: RwLock::new(persona_cfg),
@@ -126,6 +130,7 @@ impl CognitiveRouter {
             semantic_cache: DashMap::new(),
             http,
             memory,
+            scheduler,
             workspace_root: workspace_root.to_path_buf(),
             gemini_api_key: RwLock::new(gemini_api_key),
             detected_ram_gb,
@@ -191,6 +196,11 @@ impl CognitiveRouter {
     /// Returns the active output delivery mode (`Text` for instant Skydive bubble, `Voice` for direct Gemini Voice).
     pub fn active_response_mode(&self) -> ResponseMode {
         *self.active_response_mode.read()
+    }
+
+    /// Internal key accessor for passing DPAPI key directly to child process env (NEVER log or print!).
+    pub fn gemini_api_key_secret(&self) -> Option<String> {
+        self.gemini_api_key.read().clone().filter(|s| !s.trim().is_empty())
     }
 
     /// Switches between Skydive `Text` mode and direct Gemini `Voice` mode and persists across restarts.
@@ -892,6 +902,12 @@ impl CognitiveRouter {
                     Language::English => "Shutting down.".into(),
                     Language::Swedish => "Stänger av nu.".into(),
                 },
+                InstantCommand::MeetingControl { start } => match (*start, lang) {
+                    (true, Language::English) => "Meeting recording started.".into(),
+                    (false, Language::English) => "Meeting recording stopped.".into(),
+                    (true, Language::Swedish) => "Mötesinspelning startad.".into(),
+                    (false, Language::Swedish) => "Mötesinspelning stoppad.".into(),
+                },
                 InstantCommand::SwitchLanguage(l) => {
                     eff_lang = *l;
                     if speaker.is_owner()
@@ -905,16 +921,25 @@ impl CognitiveRouter {
                     }
                 }
                 InstantCommand::SwitchResponseMode(mode) => {
-                    if speaker.is_owner()
-                        && let Err(e) = self.set_response_mode(*mode)
-                    {
-                        eprintln!("[mode] ERROR persisting response mode '{}': {e}", mode.as_str());
-                    }
-                    match (*mode, lang) {
-                        (ResponseMode::Voice, Language::English) => "Gemini voice is on.".into(),
-                        (ResponseMode::Text, Language::English) => "Text mode on.".into(),
-                        (ResponseMode::Voice, Language::Swedish) => "Geminis röst är på.".into(),
-                        (ResponseMode::Text, Language::Swedish) => "Textläge på.".into(),
+                    // Stateless `/api/chat` has no `DuplexBridge` handle; only allow Text/Voice persistence here!
+                    if *mode == ResponseMode::Duplex {
+                        match lang {
+                            Language::English => "Use the Duplex button or /api/response-mode to start full-duplex mode.".into(),
+                            Language::Swedish => "Använd Duplex-knappen eller /api/response-mode för att starta full-duplex.".into(),
+                        }
+                    } else {
+                        if speaker.is_owner()
+                            && let Err(e) = self.set_response_mode(*mode)
+                        {
+                            eprintln!("[mode] ERROR persisting response mode '{}': {e}", mode.as_str());
+                        }
+                        match (*mode, lang) {
+                            (ResponseMode::Voice, Language::English) => "Gemini voice is on.".into(),
+                            (ResponseMode::Text, Language::English) => "Text mode on.".into(),
+                            (ResponseMode::Voice, Language::Swedish) => "Geminis röst är på.".into(),
+                            (ResponseMode::Text, Language::Swedish) => "Textläge på.".into(),
+                            (ResponseMode::Duplex, _) => unreachable!(),
+                        }
                     }
                 }
                 InstantCommand::AdjustPersonality { slider, delta } => {
@@ -1480,6 +1505,20 @@ impl CognitiveRouter {
         win_ctx: &ActiveWindowContext,
         sentence_tx: std::sync::mpsc::Sender<String>,
     ) -> Result<StreamTurnMetrics> {
+        self.stream_turn_sentences_with_recall(user_text, speaker, lang, win_ctx, sentence_tx, None)
+            .await
+    }
+
+    /// Streams sentences with an optional cache-preserving Linger `AgentMemory` recall note appended ONLY to the outgoing prompt (never recorded into chat history!).
+    pub async fn stream_turn_sentences_with_recall(
+        &self,
+        user_text: &str,
+        speaker: &SpeakerIdentity,
+        lang: Language,
+        win_ctx: &ActiveWindowContext,
+        sentence_tx: std::sync::mpsc::Sender<String>,
+        hidden_recall: Option<&str>,
+    ) -> Result<StreamTurnMetrics> {
         let t0 = Instant::now();
         let hour = Local::now().hour();
         let is_late_night = !(7..23).contains(&hour);
@@ -1522,6 +1561,11 @@ impl CognitiveRouter {
         let sys_prompt = self.build_system_prompt_for_query(speaker, lang, win_ctx, true, &retrieved_mems, user_text);
         let cfg = self.config.read().clone();
 
+        let prompt_user_text = match hidden_recall {
+            Some(note) if !note.trim().is_empty() => format!("{user_text}\n\n{note}"),
+            _ => user_text.to_string(),
+        };
+
         // Strict Cloud Brain path (true Gemini SSE streaming so OmniVoice starts synthesizing Sentence #1
         // WHILE Gemini is still streaming Sentence #2-#5! NEVER silently substitutes local Ollama on failure!)
         if self.should_use_strict_cloud(&cfg) {
@@ -1531,7 +1575,7 @@ impl CognitiveRouter {
             } else {
                 self.history_owner.read().clone()
             };
-            let contents = crate::build_gemini_contents(&hist_snap, user_text, None);
+            let contents = crate::build_gemini_contents(&hist_snap, &prompt_user_text, None);
             let mut pending = String::new();
             let mut emitted = 0usize;
             let mut on_delta = |delta: &str| {
@@ -1606,7 +1650,7 @@ impl CognitiveRouter {
         };
         let start = hist.len().saturating_sub(6);
         msgs.extend_from_slice(&hist[start..]);
-        msgs.push(ChatMessage { role: "user".into(), content: user_text.into() });
+        msgs.push(ChatMessage { role: "user".into(), content: prompt_user_text });
 
         let keep_alive_val: serde_json::Value = if cfg.router.ollama.keep_alive == "-1" {
             serde_json::json!(-1)

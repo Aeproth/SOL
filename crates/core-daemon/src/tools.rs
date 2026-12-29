@@ -134,6 +134,16 @@ pub struct SolAgentRuntime {
     pub next_ui_state_id: AtomicU64,
     pub last_ui_obs: Mutex<Option<ObservedUiState>>,
     pub last_screen_jpeg: Mutex<Option<String>>,
+    pub wiki: Arc<memory_graph::PersonalWiki>,
+    pub agent_memory: Arc<memory_graph::AgentMemoryStore>,
+    pub proactive: Arc<memory_graph::ProactiveStore>,
+    pub tasks: Arc<crate::tasks::TaskManager>,
+    pub meetings: Arc<crate::tasks::MeetingRecorder>,
+    pub duplex: Arc<crate::tasks::DuplexBridge>,
+    /// Latest Duplex user utterance `(text, expect_interrupt)` for CaMeL gating without wiping typed barge-in!
+    pub duplex_last_user_text: RwLock<(String, bool)>,
+    pub duplex_model_speaking: AtomicBool,
+    pub desktop_input_lane: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SolAgentRuntime {
@@ -159,6 +169,27 @@ impl SolAgentRuntime {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
+        let wiki = Arc::new(
+            memory_graph::PersonalWiki::open(root.join(&cfg.linger.wiki_dir))
+                .unwrap_or_else(|_| memory_graph::PersonalWiki::open(root.join("data/wiki")).unwrap()),
+        );
+        let agent_memory = Arc::new(
+            memory_graph::AgentMemoryStore::open(root.join(&cfg.linger.agent_memory_dir))
+                .unwrap_or_else(|_| memory_graph::AgentMemoryStore::open(root.join("data/agent-memory")).unwrap()),
+        );
+        let proactive = Arc::new(
+            memory_graph::ProactiveStore::open(root.join(&cfg.linger.proactive_dir))
+                .unwrap_or_else(|_| memory_graph::ProactiveStore::open(root.join("data/proactive")).unwrap()),
+        );
+        let tasks = Arc::new(
+            crate::tasks::TaskManager::open(root.join(&cfg.linger.playground_dir))
+                .unwrap_or_else(|_| crate::tasks::TaskManager::open(root.join("data/playground")).unwrap()),
+        );
+        let meetings = Arc::new(
+            crate::tasks::MeetingRecorder::open(root.join(&cfg.linger.meetings_dir))
+                .unwrap_or_else(|_| crate::tasks::MeetingRecorder::open(root.join("data/meetings")).unwrap()),
+        );
+        let duplex = Arc::new(crate::tasks::DuplexBridge::new(root.clone()));
         Self {
             root,
             cfg: RwLock::new(cfg),
@@ -179,7 +210,388 @@ impl SolAgentRuntime {
             next_ui_state_id: AtomicU64::new(1),
             last_ui_obs: Mutex::new(None),
             last_screen_jpeg: Mutex::new(None),
+            wiki,
+            agent_memory,
+            proactive,
+            tasks,
+            meetings,
+            duplex,
+            duplex_last_user_text: RwLock::new((String::new(), false)),
+            duplex_model_speaking: AtomicBool::new(false),
+            desktop_input_lane: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Publishes live Linger tasks, meeting recording, proactive notices & Duplex state to `sol ui` and PWA.
+    pub fn sync_linger_ui_state(&self, proactive_alert: Option<&str>) {
+        let running = self.tasks.running_count();
+        let rec = self.meetings.is_recording();
+        let dup = self.duplex.status();
+        let mut guard = self.pwa_state.ui_state.write();
+        if !guard.is_object() {
+            *guard = serde_json::json!({});
+        }
+        if let Some(obj) = guard.as_object_mut() {
+            obj.insert("response_mode".into(), serde_json::json!(self.router.active_response_mode().as_str()));
+            obj.insert("running_tasks".into(), serde_json::json!(running));
+            obj.insert("meeting_recording".into(), serde_json::json!(rec));
+            obj.insert("duplex_active".into(), serde_json::json!(dup.active));
+            obj.insert("duplex_backend".into(), serde_json::json!(dup.backend));
+            if let Some(alert) = proactive_alert {
+                obj.insert("proactive_alert".into(), serde_json::json!(alert));
+            }
+        }
+    }
+
+    /// Returns true if Air-Gap Offline is active AND an active Duplex session uses a cloud or non-loopback endpoint.
+    pub fn duplex_disallowed_by_air_gap(&self) -> bool {
+        let air_gap =
+            self.cfg.read().general.air_gap_offline || self.router.config.read().general.air_gap_offline;
+        if !air_gap {
+            return false;
+        }
+        let (active, backend, allows_cloud) = self.duplex.air_gap_snapshot();
+        if !active {
+            return false;
+        }
+        if allows_cloud || backend != "personaplex" {
+            return true;
+        }
+        let ep = self.cfg.read().voice.personaplex.endpoint.clone();
+        let host = reqwest::Url::parse(&ep)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    }
+
+    /// Starts full-duplex simultaneous talk+listen / write+listen session (Gemini Live or NVIDIA PersonaPlex).
+    pub fn start_duplex_mode(self: &Arc<Self>) -> Result<String> {
+        let pcfg = self.cfg.read().voice.personaplex.clone();
+        let air_gap = self.cfg.read().general.air_gap_offline || self.router.config.read().general.air_gap_offline;
+        if air_gap {
+            anyhow::ensure!(
+                pcfg.duplex_backend.eq_ignore_ascii_case("personaplex"),
+                "Air-Gap Offline mode is active — cloud Gemini Live Duplex is disabled."
+            );
+            let parsed_ep = reqwest::Url::parse(&pcfg.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_default();
+            anyhow::ensure!(
+                matches!(parsed_ep.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"),
+                "Air-Gap Offline mode blocks non-local PersonaPlex endpoint '{}'.",
+                pcfg.endpoint
+            );
+        }
+        let lang = self.router.active_language();
+        let api_key = if air_gap { None } else { self.router.gemini_api_key_secret() };
+        let sys_prompt = format!(
+            "You are Sol, Levi's sharp, warm, concise personal AI partner. Reply in {} (1-2 natural spoken sentences). You can talk and listen at the same time and run PC tools.",
+            lang.display_name()
+        );
+        const DUPLEX_ALLOWED_TOOLS: &[&str] = &[
+            "inspect_screen",
+            "window_control",
+            "launch_app",
+            "wiz_lights",
+            "weather_smhi",
+            "wiki_search",
+            "delegate_task",
+        ];
+        // Expose compact tool declarations in Live Interactions format (`{"type":"function",...}`)
+        let live_tools: Vec<serde_json::Value> = Self::ollama_tool_schemas()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                let name = f.get("name")?.as_str()?;
+                if DUPLEX_ALLOWED_TOOLS.contains(&name) {
+                    Some(serde_json::json!({
+                        "type": "function",
+                        "name": name,
+                        "description": f["description"],
+                        "parameters": f["parameters"],
+                    }))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let me = self.clone();
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let user_cap = Arc::new(Mutex::new(String::new()));
+        let model_cap = Arc::new(Mutex::new(String::new()));
+        let duplex_tainted = Arc::new(AtomicBool::new(false));
+        let uc = user_cap.clone();
+        let mc = model_cap.clone();
+        let dt = duplex_tainted.clone();
+        *self.duplex_last_user_text.write() = (String::new(), false);
+        self.duplex_model_speaking.store(false, Ordering::Release);
+
+        self.duplex.start_session(
+            api_key.as_deref(),
+            &pcfg,
+            lang,
+            &sys_prompt,
+            serde_json::Value::Array(live_tools),
+            !air_gap,
+            Arc::new(move |ev| match ev {
+                crate::tasks::DuplexInboundEvent::Ready { backend, model } => {
+                    println!("[duplex] READY backend={backend} model={model}");
+                    me.sync_linger_ui_state(Some(""));
+                    me.set_ui_live_bubble(
+                        "listening",
+                        &format!("Sol · Duplex ({backend})"),
+                        "",
+                        &format!("Full-duplex live ({model}) — talk or type anytime."),
+                        false,
+                        &[],
+                    );
+                }
+                crate::tasks::DuplexInboundEvent::Transcript { source, text, is_final } => {
+                    if source == "user" {
+                        let mut u = uc.lock();
+                        if is_final && !text.is_empty() {
+                            *u = text.clone();
+                        } else if !text.is_empty() {
+                            u.push_str(&text);
+                        }
+                        if !u.trim().is_empty() {
+                            *me.duplex_last_user_text.write() = (u.clone(), false);
+                        }
+                        let u_snap = u.clone();
+                        if is_final {
+                            if !u_snap.trim().is_empty() {
+                                me.meetings.append_utterance("Levi", &u_snap);
+                            }
+                            // Clear accumulator on turn completion so next turn never concatenates old keywords!
+                            u.clear();
+                        }
+                        let m = mc.lock().clone();
+                        me.set_ui_live_bubble("listening", "Sol · Duplex", &u_snap, &m, !is_final, &[]);
+                    } else {
+                        let mut m = mc.lock();
+                        if !is_final && !text.is_empty() {
+                            me.duplex_model_speaking.store(true, Ordering::Release);
+                        }
+                        if is_final && !text.is_empty() {
+                            // Authoritative final transcript replaces accumulated deltas (prevents doubled lines!)
+                            *m = text.clone();
+                        } else if !text.is_empty() {
+                            m.push_str(&text);
+                        }
+                        if is_final {
+                            me.meetings.append_utterance("Sol", &m);
+                        } else if m.len() > 2000 {
+                            // Cap unbounded PersonaPlex continuous streams and flush chunk to meeting log
+                            me.meetings.append_utterance("Sol", &m);
+                            let keep: String = m.chars().rev().take(240).collect::<String>().chars().rev().collect();
+                            *m = keep;
+                        }
+                        let u = uc.lock().clone();
+                        me.set_ui_live_bubble("speaking", "Sol · Duplex", &u, &m, !is_final, &[]);
+                        if is_final {
+                            me.duplex_model_speaking.store(false, Ordering::Release);
+                            m.clear();
+                            uc.lock().clear();
+                            // Always expire completed turn's CaMeL authorization (cannot leak across turns!)
+                            *me.duplex_last_user_text.write() = (String::new(), false);
+                        }
+                    }
+                }
+                crate::tasks::DuplexInboundEvent::Interrupted => {
+                    me.duplex_model_speaking.store(false, Ordering::Release);
+                    mc.lock().clear();
+                    uc.lock().clear();
+                    // Preserve a typed `mode="immediate"` barge-in command ONLY when armed during model speech!
+                    let mut lu = me.duplex_last_user_text.write();
+                    if lu.1 {
+                        lu.1 = false;
+                    } else {
+                        lu.0.clear();
+                    }
+                    me.set_ui_status("listening", "Sol · Duplex (barge-in)", "");
+                }
+                crate::tasks::DuplexInboundEvent::FunctionCall { call_id, name, arguments } => {
+                    // Enforce strict allowlist + CaMeL taint gate + untrusted data spotlighting + secret redaction!
+                    if !DUPLEX_ALLOWED_TOOLS.contains(&name.as_str()) {
+                        let _ = me.duplex.send_tool_result(
+                            &call_id,
+                            &name,
+                            "Blocked: tool is not permitted in Duplex voice session.",
+                            true,
+                        );
+                        return;
+                    }
+                    let last_u = me.duplex_last_user_text.read().0.clone();
+                    // Always block self-shutdown via Duplex unless user explicitly spoke/typed a shutdown command
+                    if name == "window_control"
+                        && arguments["action"].as_str().is_some_and(|a| a.eq_ignore_ascii_case("shutdown_sol"))
+                        && !matches!(
+                            cognitive_router::match_instant_command(&last_u),
+                            Some(InstantCommand::ShutdownSol)
+                        )
+                    {
+                        let _ = me.duplex.send_tool_result(
+                            &call_id,
+                            &name,
+                            "Blocked: shutdown_sol requires explicit owner shutdown command.",
+                            true,
+                        );
+                        return;
+                    }
+                    if dt.load(Ordering::Acquire) && Self::is_camel_blocked_side_effect(&last_u, &name, &arguments) {
+                        println!("[security] Duplex CaMeL blocked side-effect tool '{name}' after external taint.");
+                        let _ = me.duplex.send_tool_result(
+                            &call_id,
+                            &name,
+                            "Blocked by CaMeL security policy after external untrusted data entered session.",
+                            true,
+                        );
+                        return;
+                    }
+                    if let Some(ref h) = rt_handle {
+                        let me2 = me.clone();
+                        let dt2 = dt.clone();
+                        h.spawn(async move {
+                            let rec = me2.execute_tool_with_ui(&name, &arguments, false).await;
+                            let is_err = rec.result.starts_with("Verktygsfel");
+                            let mut safe = redact_secrets_for_cloud(&rec.result);
+                            if Self::is_external_untrusted_tool(&name) {
+                                dt2.store(true, Ordering::Release);
+                                let (wrapped, flagged) = spotlight_untrusted_data(&name, &safe);
+                                if flagged {
+                                    println!("[security] Duplex spotlighting flagged possible prompt-injection in '{name}'!");
+                                }
+                                safe = wrapped;
+                            }
+                            let _ = me2.duplex.send_tool_result(&call_id, &name, &safe, is_err);
+                            if name == "inspect_screen" && me2.duplex.is_connected() {
+                                me2.set_ui_status("listening", "Sol · Duplex", "");
+                            }
+                        });
+                    }
+                }
+                crate::tasks::DuplexInboundEvent::Status(s) => {
+                    println!("[duplex] status: {s}");
+                    if s.eq_ignore_ascii_case("idle") || s.eq_ignore_ascii_case("completed") {
+                        me.duplex_model_speaking.store(false, Ordering::Release);
+                        mc.lock().clear();
+                        uc.lock().clear();
+                        *me.duplex_last_user_text.write() = (String::new(), false);
+                    }
+                    me.sync_linger_ui_state(None);
+                }
+                crate::tasks::DuplexInboundEvent::Error(e) => {
+                    eprintln!("[duplex] error: {e}");
+                    me.sync_linger_ui_state(Some("Duplex notice"));
+                }
+                crate::tasks::DuplexInboundEvent::Disconnected(reason) => {
+                    eprintln!("[duplex] disconnected: {reason}");
+                    me.duplex_model_speaking.store(false, Ordering::Release);
+                    mc.lock().clear();
+                    uc.lock().clear();
+                    *me.duplex_last_user_text.write() = (String::new(), false);
+                    if me.router.active_response_mode() == ResponseMode::Duplex {
+                        let _ = me.router.set_response_mode(ResponseMode::Text);
+                    }
+                    me.sync_linger_ui_state(Some("Duplex disconnected"));
+                }
+            }),
+        )?;
+        self.sync_linger_ui_state(None);
+        let active_model = if pcfg.duplex_backend.eq_ignore_ascii_case("gemini_duplex") {
+            &pcfg.gemini_duplex_model
+        } else {
+            &pcfg.gemini_live_model
+        };
+        Ok(format!(
+            "Duplex started (backend={}, model={})",
+            pcfg.duplex_backend, active_model
+        ))
+    }
+
+    /// Spawns a non-blocking Linger AlterEgo background task while Meta keeps chatting with the user!
+    pub fn spawn_alterego_task(
+        self: &Arc<Self>,
+        title: &str,
+        role: &str,
+        brief: &str,
+    ) -> Result<crate::tasks::DelegatedTask> {
+        let max_tasks = self.cfg.read().linger.max_concurrent_tasks.max(1);
+        anyhow::ensure!(
+            self.tasks.running_count() < max_tasks,
+            "Max antal samtidiga AlterEgo-uppgifter ({max_tasks}) uppnått — vänta eller avbryt en uppgift först."
+        );
+        let (rec, cancel_flag) = self.tasks.create_task_record(title, role, brief)?;
+        self.sync_linger_ui_state(None);
+        let me = self.clone();
+        let tid = rec.id.clone();
+        let t_title = rec.title.clone();
+        let t_role = rec.role.clone();
+        let t_brief = rec.brief.clone();
+        let lang = self.router.active_language();
+
+        tokio::spawn(async move {
+            let _lease = me
+                .router
+                .scheduler
+                .acquire(cognitive_router::ModelPriority::TaskAlterEgo)
+                .await;
+            if cancel_flag.load(Ordering::Acquire) {
+                me.sync_linger_ui_state(None);
+                return;
+            }
+            let sys = format!(
+                "You are an AlterEgo background worker (Role: {t_role}) delegated by Sol Meta. \
+                 Complete the task thoroughly and concisely in {}. Never ask the user questions — deliver the best actionable report directly.",
+                lang.display_name()
+            );
+            let contents = build_gemini_contents(&[], &format!("Task: {t_title}\nBrief:\n{t_brief}"), None);
+            let air_gap_now =
+                me.cfg.read().general.air_gap_offline || me.router.config.read().general.air_gap_offline;
+            let result: Result<String> = if me.router.has_gemini_key() && !air_gap_now {
+                me.router
+                    .call_gemini_agent_step(&sys, &contents, None, true)
+                    .await
+                    .map(|s| match s.outcome {
+                        GeminiAgentOutcome::Text(t) => t,
+                        GeminiAgentOutcome::FunctionCalls { .. } => "Task step completed.".into(),
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            } else {
+                Ok(format!(
+                    "Background brief saved in data/playground/{tid}/brief.md (offline mode — ready when cloud/local model is active)."
+                ))
+            };
+
+            if cancel_flag.load(Ordering::Acquire) {
+                me.sync_linger_ui_state(None);
+                return;
+            }
+            match result {
+                Ok(report) => {
+                    me.tasks.finish_task(&tid, crate::tasks::TaskStatus::Idle, &report);
+                    let snippet: String = report.chars().take(120).collect();
+                    let _ = me
+                        .agent_memory
+                        .record_candidate("decision", &format!("Completed AlterEgo task '{t_title}': {snippet}"));
+                    // Keep unauthenticated `ui_state` generic (full report stays behind PIN-protected /api/tasks)!
+                    me.sync_linger_ui_state(Some("AlterEgo task finished"));
+                    println!("[alterego] DONE id={tid} title='{t_title}' ({} chars)", report.len());
+                }
+                Err(e) => {
+                    me.tasks.finish_task(&tid, crate::tasks::TaskStatus::Failed, &format!("Error: {e}"));
+                    me.sync_linger_ui_state(Some("AlterEgo task failed"));
+                    eprintln!("[alterego] FAILED id={tid}: {e}");
+                }
+            }
+        });
+
+        Ok(rec)
     }
 
     pub fn install_warm_stt(
@@ -252,8 +664,9 @@ impl SolAgentRuntime {
         format!("Flyttade Sol-fönstret till {desc} ({x}, {y})")
     }
 
-    /// Clean self-shutdown: signals `sol ui` to close cleanly, then exits `sol run` after 450 ms so final ack/HTTP flushes.
+    /// Clean self-shutdown: stops Duplex child cleanly, signals `sol ui` to close, then exits `sol run` after 450 ms.
     pub fn trigger_self_shutdown(&self, msg: &str) {
+        self.duplex.stop();
         let mut guard = self.pwa_state.ui_state.write();
         if !guard.is_object() {
             *guard = serde_json::json!({});
@@ -316,6 +729,9 @@ impl SolAgentRuntime {
             obj.insert("response_mode".into(), serde_json::json!(mode));
             obj.insert("active_language".into(), serde_json::json!(lang));
             obj.insert("gemini_voice".into(), serde_json::json!(voice));
+            if !user_text.is_empty() {
+                obj.insert("proactive_alert".into(), serde_json::json!(""));
+            }
         }
     }
 
@@ -351,8 +767,16 @@ impl SolAgentRuntime {
     pub fn trigger_global_panic_stop(&self) -> f64 {
         let t0 = Instant::now();
         self.panic_stop_flag.store(true, Ordering::Release);
+        // 1. Atomic audio halt + lock-free Duplex buffer flush FIRST (<0.1 ms — BEFORE any disk/stream ops!).
         audio_engine::request_audio_stop();
+        self.duplex.clear_playback_now();
         let _ = self.bridge.trigger_barge_in();
+        // 2. Tear down Duplex worker (kills child on its own mutex -> zero deadlock) before redb persist.
+        self.duplex.stop();
+        if self.router.active_response_mode() == ResponseMode::Duplex {
+            let _ = self.router.set_response_mode(ResponseMode::Text);
+        }
+        self.sync_linger_ui_state(None);
         self.set_ui_status("idle", "Sol — Stoppad (Nödstopp)", "Avbröt pågående åtgärder.");
         let dir = self.cfg.read().feedback.earcon_dir.clone();
         audio_engine::play_earcon_nonblocking(self.root.join(dir).join("error.wav"));
@@ -436,6 +860,10 @@ impl SolAgentRuntime {
             "ändra config", "uppdatera persona", "self-patch",
             "open ", "close ", "type ", "click ", "weather", "screen", "read document",
             "lamp", "lights", "desk lamp", "pronounce", "remember the rule",
+            "wiki", "påminn", "remind", "deadline", "tracking", "följ upp", "follow up",
+            "proaktiv", "proactive", "dream", "delegera", "delegate", "alterego",
+            "bakgrund", "background task", "team", "collaborate", "samarbeta",
+            "möte", "meeting", "skill", "duplex", "personaplex",
         ];
         cues.iter().any(|c| low.contains(c))
     }
@@ -1276,12 +1704,12 @@ impl SolAgentRuntime {
                 "type": "function",
                 "function": {
                     "name": "tune_voice",
-                    "description": "Switch live Gemini Voice preset (Sulafat, Fola, Kore, Despina, Vindemiatrix, Aoede) or response mode (text/voice).",
+                    "description": "Switch live Gemini Voice preset (Sulafat, Fola, Kore, Despina, Vindemiatrix, Aoede) or response mode (text/voice/duplex).",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "voice_name": { "type": "string", "enum": ["Sulafat", "Fola", "Kore", "Despina", "Vindemiatrix", "Aoede"] },
-                            "response_mode": { "type": "string", "enum": ["text", "voice"] },
+                            "response_mode": { "type": "string", "enum": ["text", "voice", "duplex"] },
                             "style": { "type": "string" }
                         }
                     }
@@ -1322,6 +1750,137 @@ impl SolAgentRuntime {
                             "patch_name": { "type": "string" }
                         },
                         "required": ["level", "target_file", "replacement"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "wiki_search",
+                    "description": "Linger Dual-List RRF knowledge search across Personal Wiki entities (clients/contacts/projects/topics/sessions) AND original memories.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "alternates": { "type": "array", "items": { "type": "string" }, "description": "Up to 6 synonyms or Swedish/English translations" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "wiki_upsert",
+                    "description": "Create or update a typed Personal Wiki Markdown page (client/contact/project/topic/session) with summary, open/closed items, citations, and Change Log.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["client", "contact", "project", "topic", "session"] },
+                            "title": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "details": { "type": "string" },
+                            "add_items": { "type": "array", "items": { "type": "string" } },
+                            "close_item_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["kind", "title"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "tracking_items",
+                    "description": "Linger Proactive 'Another Me' & Recursive Dreaming: track reminders/deadlines (respects quiet hours 22-08) or record dreaming pushback rules.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["add", "list", "close", "dream_feedback", "rules"] },
+                            "title": { "type": "string" },
+                            "due_text": { "type": "string" },
+                            "due_minutes_from_now": { "type": "integer" },
+                            "urgent": { "type": "boolean" },
+                            "kind": { "type": "string" },
+                            "leaning": { "type": "string", "enum": ["remind_directly", "track_for_follow_up", "stay_silent"] },
+                            "time_window": { "type": "string" },
+                            "direct": { "type": "boolean" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "delegate_task",
+                    "description": "Linger Meta/AlterEgo: delegate long research/drafting/planning work to a non-blocking background AlterEgo while continuing to chat with the user.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["create", "list", "cancel"] },
+                            "title": { "type": "string" },
+                            "role": { "type": "string" },
+                            "brief": { "type": "string" },
+                            "task_id": { "type": "string" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "team_collaborate",
+                    "description": "Linger team.md Multi-Agent Protocol: publish data/playground/team.md and spawn coordinated specialist AlterEgo agents in parallel.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "goal": { "type": "string" },
+                            "members": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "role": { "type": "string" },
+                                        "brief": { "type": "string" },
+                                        "handoff": { "type": "string" }
+                                    },
+                                    "required": ["role", "brief"]
+                                }
+                            }
+                        },
+                        "required": ["goal", "members"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "meeting_recorder",
+                    "description": "Linger live Meeting Recorder: start/stop live mic transcription to data/meetings/, answer live 'ask' questions, and auto-file Session wiki pages.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start", "stop", "ask", "status"] },
+                            "title": { "type": "string" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "load_skill",
+                    "description": "List or load one of Sol's built-in Linger skills from config/skills/ (collaborate, meeting-minutes, proactive-response, personal-profile, humanlike-browse).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "load"] },
+                            "name": { "type": "string" }
+                        },
+                        "required": ["action"]
                     }
                 }
             }
@@ -1405,7 +1964,7 @@ impl SolAgentRuntime {
             add("learn_pronunciation");
             add("learn_word_from_mic");
         }
-        if ["röst", "voice", "snabbare", "lugnare", "varmare", "sulafat", "fola", "kore", "textläge", "röstläge"]
+        if ["röst", "voice", "snabbare", "lugnare", "varmare", "sulafat", "fola", "kore", "textläge", "röstläge", "duplex", "full-duplex", "personaplex"]
             .iter()
             .any(|k| low.contains(k))
         {
@@ -1430,6 +1989,38 @@ impl SolAgentRuntime {
         {
             add("run_terminal");
             add("self_patch");
+        }
+        if ["wiki", "projekt", "kontakt", "kund", "minns", "remember", "who is", "vem är", "knowledge", "notes"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("wiki_search");
+            add("wiki_upsert");
+        }
+        if ["påminn", "remind", "deadline", "följ upp", "follow up", "dreaming", "not now", "inte nu", "tell me sooner"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("tracking_items");
+        }
+        if ["bakgrund", "background", "delegera", "delegate", "alterego", "team", "samarbeta", "collaborate", "research"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("delegate_task");
+            add("team_collaborate");
+        }
+        if ["möte", "meeting", "spela in", "record", "transkript", "transcript"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("meeting_recorder");
+        }
+        if ["skill", "färdighet"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("load_skill");
         }
 
         if names.is_empty() {
@@ -1543,9 +2134,13 @@ impl SolAgentRuntime {
             }
             "window_control" => {
                 // Action-specific CaMeL guard: broad phrases like "switch to" ("Switch to English")
-                // MUST NEVER unlock `close`/`focus`/`move_to_tv` after untrusted screen/web taint!
+                // MUST NEVER unlock `close`/`focus`/`move_to_tv`/`shutdown_sol` after untrusted screen/web taint!
                 match args["action"].as_str().unwrap_or("list").to_ascii_lowercase().as_str() {
                     "list" => false,
+                    "shutdown_sol" => !matches!(
+                        cognitive_router::match_instant_command(user_text),
+                        Some(InstantCommand::ShutdownSol)
+                    ),
                     "close" => !["stäng", "close window", "close the window", "close app"]
                         .iter()
                         .any(|k| low.contains(k)),
@@ -1557,6 +2152,23 @@ impl SolAgentRuntime {
                         .any(|k| low.contains(k)),
                 }
             }
+            "tune_voice" => {
+                // Parse via `ResponseMode::from_str_loose` so aliases (`"live"`, `"personaplex"`, `"full_duplex"`, `" duplex "`)
+                // can NEVER bypass the strict Duplex CaMeL guard!
+                let wants_duplex = args["response_mode"]
+                    .as_str()
+                    .and_then(ResponseMode::from_str_loose)
+                    == Some(ResponseMode::Duplex);
+                if wants_duplex {
+                    !["duplex", "full-duplex", "full duplex", "personaplex", "talk and listen", "prata och lyssna"]
+                        .iter()
+                        .any(|k| low.contains(k))
+                } else {
+                    !["byt röst", "change voice", "switch voice", "text mode", "voice mode", "textläge", "röstläge", "sulafat", "fola", "kore", "despina", "aoede"]
+                        .iter()
+                        .any(|k| low.contains(k))
+                }
+            }
             "wiz_lights" => !["lampa", "lampor", "belysning", "släck", "tänd", "wiz", "lamp", "lights", "turn off", "turn on"]
                 .iter()
                 .any(|k| low.contains(k)),
@@ -1564,6 +2176,36 @@ impl SolAgentRuntime {
                 !["kom ihåg", "regel", "uttala", "lär dig", "spara regel", "remember", "rule", "pronounce"]
                     .iter()
                     .any(|k| low.contains(k))
+            }
+            "wiki_upsert" => !["wiki", "spara i wiki", "save to wiki", "uppdatera wiki", "update wiki", "lägg till i wiki", "add to wiki", "anteckna"]
+                .iter()
+                .any(|k| low.contains(k)),
+            "tracking_items" => {
+                match args["action"].as_str().unwrap_or("list").to_ascii_lowercase().as_str() {
+                    "list" | "rules" => false,
+                    _ => !["påminn", "reminder", "track", "följ upp", "follow up", "follow-up", "stäng uppgift", "close item", "proaktiv", "proactive", "dream", "regel", "rule", "todo"]
+                        .iter()
+                        .any(|k| low.contains(k)),
+                }
+            }
+            "delegate_task" => {
+                match args["action"].as_str().unwrap_or("list").to_ascii_lowercase().as_str() {
+                    "list" => false,
+                    _ => !["delegera", "delegate", "bakgrund", "background", "alterego", "alter ego", "avbryt uppgift", "cancel task", "kör i bakgrunden", "run in background"]
+                        .iter()
+                        .any(|k| low.contains(k)),
+                }
+            }
+            "team_collaborate" => !["team", "samarbeta", "collaborate", "multi-agent", "team.md"]
+                .iter()
+                .any(|k| low.contains(k)),
+            "meeting_recorder" => {
+                match args["action"].as_str().unwrap_or("status").to_ascii_lowercase().as_str() {
+                    "status" | "ask" => false,
+                    _ => !["möte", "meeting", "spela in", "record", "anteckningar", "minutes", "transkrib"]
+                        .iter()
+                        .any(|k| low.contains(k)),
+                }
             }
             "web_reach" => {
                 let ch = args["channel"].as_str().unwrap_or("").trim().to_ascii_lowercase();
@@ -1679,22 +2321,34 @@ impl SolAgentRuntime {
 
     /// Execute one real tool call dispatched by `sol:latest` (or L0 fast-path)
     pub async fn execute_tool(self: &Arc<Self>, name: &str, args: &serde_json::Value) -> ToolExecutionRecord {
+        self.execute_tool_with_ui(name, args, true).await
+    }
+
+    /// Execute one real tool call with optional UI status update (`update_ui = false` for direct REST API & Duplex callbacks).
+    pub async fn execute_tool_with_ui(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+        update_ui: bool,
+    ) -> ToolExecutionRecord {
         let t0 = Instant::now();
-        let label = match name {
-            "inspect_screen" => "Sol — Läser skärm...",
-            "show_screen_hint" => "Sol — Visar tips...",
-            "read_document" => "Sol — Läser dokument...",
-            "launch_app" | "window_control" | "ui_interact" => "Sol — Styr Windows...",
-            "browser_agent" | "chrome_tabs" => "Sol — Styr Chrome...",
-            "web_reach" => "Sol — Söker på webben...",
-            "wiz_lights" => "Sol — Styr WiZ...",
-            "tune_voice" | "learn_pronunciation" | "learn_word_from_mic" => "Sol — Anpassar röst...",
-            "learn_preference" | "self_patch" => "Sol — Sparar regel...",
-            "weather_smhi" => "Sol — Hämtar SMHI...",
-            "file_search" => "Sol — Söker filer...",
-            _ => "Sol — Kör verktyg...",
-        };
-        self.set_ui_status("working", label, &format!("Kör verktyg: {name}"));
+        if update_ui {
+            let label = match name {
+                "inspect_screen" => "Sol — Läser skärm...",
+                "show_screen_hint" => "Sol — Visar tips...",
+                "read_document" => "Sol — Läser dokument...",
+                "launch_app" | "window_control" | "ui_interact" => "Sol — Styr Windows...",
+                "browser_agent" | "chrome_tabs" => "Sol — Styr Chrome...",
+                "web_reach" => "Sol — Söker på webben...",
+                "wiz_lights" => "Sol — Styr WiZ...",
+                "tune_voice" | "learn_pronunciation" | "learn_word_from_mic" => "Sol — Anpassar röst...",
+                "learn_preference" | "self_patch" => "Sol — Sparar regel...",
+                "weather_smhi" => "Sol — Hämtar SMHI...",
+                "file_search" => "Sol — Söker filer...",
+                _ => "Sol — Kör verktyg...",
+            };
+            self.set_ui_status("working", label, &format!("Kör verktyg: {name}"));
+        }
 
         let res: Result<String> = match name {
             "inspect_screen" => {
@@ -1795,6 +2449,7 @@ impl SolAgentRuntime {
                 }
             }
             "ui_interact" => {
+                let _input_lane_guard = self.desktop_input_lane.lock().await;
                 let act = args["action"].as_str().unwrap_or("type_text");
                 let text = args["text"].as_str().unwrap_or("");
                 let target_app_raw = args["target_app"].as_str().unwrap_or("").trim();
@@ -2050,6 +2705,23 @@ impl SolAgentRuntime {
                     && let Some(mode) = ResponseMode::from_str_loose(mode_s)
                 {
                     let _ = self.router.set_response_mode(mode);
+                    if mode == ResponseMode::Duplex {
+                        if let Err(e) = self.start_duplex_mode() {
+                            if self.router.active_response_mode() == ResponseMode::Duplex {
+                                let _ = self.router.set_response_mode(ResponseMode::Text);
+                            }
+                            self.sync_linger_ui_state(None);
+                            return ToolExecutionRecord {
+                                tool: name.to_string(),
+                                args: args.clone(),
+                                result: format!("Verktygsfel (tune_voice): kunde inte starta Duplex ({e})"),
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            };
+                        }
+                    } else {
+                        self.duplex.stop();
+                        self.sync_linger_ui_state(None);
+                    }
                 }
                 if let Some(vn) = args["voice_name"].as_str() {
                     self.router.set_gemini_voice_name(vn);
@@ -2108,7 +2780,15 @@ impl SolAgentRuntime {
                             room_reverb_mix: reloaded.audio.master_room_reverb_mix,
                             barge_in_fade_ms: reloaded.audio.barge_in_fade_ms,
                         });
+                        let now_air_gap = reloaded.general.air_gap_offline;
                         *self.cfg.write() = reloaded;
+                        if now_air_gap && self.duplex.is_active() && self.duplex_disallowed_by_air_gap() {
+                            self.duplex.stop();
+                            if self.router.active_response_mode() == ResponseMode::Duplex {
+                                let _ = self.router.set_response_mode(ResponseMode::Text);
+                            }
+                            self.sync_linger_ui_state(None);
+                        }
                         Ok(format!("Nivå A Config-patch hot-reloadad: {} (backup: {})", r.target_file, r.backup_path))
                     })
                 } else {
@@ -2125,6 +2805,260 @@ impl SolAgentRuntime {
                     })
                     .await
                     .unwrap_or_else(|e| Err(anyhow::anyhow!("self_patch join error: {e}")))
+                }
+            }
+            "wiki_search" => {
+                let q = args["query"].as_str().unwrap_or("");
+                let alts: Vec<String> = args["alternates"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let res = self.wiki.search_dual_list(q, &alts, Some(&self.router.memory), 5);
+                let wiki_lines: Vec<String> = res
+                    .wiki_hits
+                    .iter()
+                    .map(|h| format!("[Wiki:{}] {} — {}", h.kind, h.title, h.snippet))
+                    .collect();
+                let orig_lines: Vec<String> = res
+                    .original_hits
+                    .iter()
+                    .map(|h| format!("[Orig:{}] {}", h.source, h.snippet))
+                    .collect();
+                Ok(format!(
+                    "WIKI ({}): {}\nORIGINALS ({}): {}",
+                    wiki_lines.len(),
+                    if wiki_lines.is_empty() { "(none)".into() } else { wiki_lines.join(" | ") },
+                    orig_lines.len(),
+                    if orig_lines.is_empty() { "(none)".into() } else { orig_lines.join(" | ") }
+                ))
+            }
+            "wiki_upsert" => {
+                let kind = memory_graph::WikiEntityKind::from_str_loose(args["kind"].as_str().unwrap_or("topic"));
+                let title = args["title"].as_str().unwrap_or("Untitled");
+                let summary_opt = args["summary"].as_str().map(|s| (s, args["reason"].as_str().unwrap_or("update")));
+                let details_opt = args["details"].as_str();
+                let add_items: Vec<String> = args["add_items"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let close_ids: Vec<String> = args["close_item_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                self.wiki
+                    .upsert_page(kind, title, summary_opt, details_opt, &add_items, &close_ids, Some("sol:live-chat"))
+                    .map(|(p, path)| {
+                        let _ = self.agent_memory.record_candidate("decision", &format!("Updated wiki {} '{}'", p.kind.label(), p.title));
+                        format!("Sparade wiki-sida '{}' ({}) i {}", p.title, p.kind.label(), path.display())
+                    })
+            }
+            "tracking_items" => {
+                let act = args["action"].as_str().unwrap_or("list");
+                match act {
+                    "add" => {
+                        let title = args["title"].as_str().unwrap_or("Reminder");
+                        let due_text = args["due_text"].as_str().map(str::to_string);
+                        let due_at = args["due_minutes_from_now"]
+                            .as_i64()
+                            .map(|mins| chrono::Utc::now() + chrono::Duration::minutes(mins.clamp(0, 525_600)));
+                        let urgent = args["urgent"].as_bool().unwrap_or(false);
+                        self.proactive
+                            .add_tracking_item(title, due_at, due_text, urgent)
+                            .map(|it| format!("Skapade Tracking Item {} '{}' (urgent={})", it.id, it.title, it.urgent))
+                    }
+                    "close" => {
+                        let target = args["title"].as_str().unwrap_or("");
+                        self.proactive.close_tracking_item(target).map(|opt| match opt {
+                            Some(it) => format!("Stängde Tracking Item {} '{}'", it.id, it.title),
+                            None => format!("Hittade inget öppet Tracking Item för '{target}'"),
+                        })
+                    }
+                    "dream_feedback" => {
+                        let matter = args["title"].as_str().unwrap_or("proactive notice");
+                        let kind = args["kind"].as_str().unwrap_or(matter);
+                        let leaning = memory_graph::DreamLeaning::from_str_loose(
+                            args["leaning"].as_str().unwrap_or("track_for_follow_up"),
+                        );
+                        let tw = args["time_window"].as_str();
+                        let direct = args["direct"].as_bool().unwrap_or(false);
+                        self.proactive
+                            .record_dreaming_feedback(matter, kind, leaning, tw, direct)
+                            .map(|(g, note)| format!("Dreaming v{}: {note} (regler={}, ledtrådar={})", g.version, g.specific.len(), g.clues.len()))
+                    }
+                    "rules" => {
+                        let g = self.proactive.load_guideline();
+                        Ok(format!(
+                            "Proactive Guideline v{}: Regler=[{}] | Ledtrådar={}",
+                            g.version,
+                            g.specific.join(" ; "),
+                            g.clues.len()
+                        ))
+                    }
+                    _ => {
+                        let open: Vec<String> = self
+                            .proactive
+                            .load_items()
+                            .into_iter()
+                            .filter(|i| i.status == memory_graph::TrackingStatus::Open)
+                            .map(|i| {
+                                format!(
+                                    "{}: {} (due={}, urgent={})",
+                                    i.id,
+                                    i.title,
+                                    i.due_text.or_else(|| i.due_at.map(|d| d.to_rfc3339())).unwrap_or_else(|| "none".into()),
+                                    i.urgent
+                                )
+                            })
+                            .collect();
+                        Ok(if open.is_empty() {
+                            "Inga öppna Tracking Items.".into()
+                        } else {
+                            format!("Öppna Tracking Items ({}): {}", open.len(), open.join(" | "))
+                        })
+                    }
+                }
+            }
+            "delegate_task" => {
+                let act = args["action"].as_str().unwrap_or("list");
+                match act {
+                    "create" => {
+                        let title = args["title"].as_str().unwrap_or("Background Task");
+                        let role = args["role"].as_str().unwrap_or("AlterEgo");
+                        let brief = args["brief"].as_str().unwrap_or(title);
+                        self.spawn_alterego_task(title, role, brief).map(|t| {
+                            format!(
+                                "Startade bakgrunds-AlterEgo {} ('{}', roll={}) i {} — du kan fortsätta prata/skriva samtidigt!",
+                                t.id, t.title, t.role, t.workspace_dir
+                            )
+                        })
+                    }
+                    "cancel" => {
+                        let id = args["task_id"].as_str().or_else(|| args["title"].as_str()).unwrap_or("");
+                        match self.tasks.cancel_task(id) {
+                            Some(t) => {
+                                self.sync_linger_ui_state(None);
+                                Ok(format!("Avbröt AlterEgo-uppgift {} ('{}')", t.id, t.title))
+                            }
+                            None => Ok(format!("Hittade ingen uppgift '{id}'")),
+                        }
+                    }
+                    _ => {
+                        let list: Vec<String> = self
+                            .tasks
+                            .list_tasks()
+                            .into_iter()
+                            .take(8)
+                            .map(|t| format!("{} [{}] {:?}: {}", t.id, t.role, t.status, t.title))
+                            .collect();
+                        Ok(if list.is_empty() {
+                            "Inga delegerade bakgrundsuppgifter.".into()
+                        } else {
+                            format!("AlterEgo-uppgifter: {}", list.join(" | "))
+                        })
+                    }
+                }
+            }
+            "team_collaborate" => {
+                let goal = args["goal"].as_str().unwrap_or("Team collaboration");
+                let members_arr = args["members"].as_array().cloned().unwrap_or_default();
+                let mut roles = Vec::new();
+                for m in members_arr.into_iter().take(4) {
+                    let r = m["role"].as_str().unwrap_or("Specialist").to_string();
+                    let b = m["brief"].as_str().unwrap_or(goal).to_string();
+                    let h = m["handoff"].as_str().unwrap_or("Report back to Meta (Sol)").to_string();
+                    roles.push((r, b, h));
+                }
+                if roles.is_empty() {
+                    roles.push(("Researcher".into(), goal.to_string(), "Report to Meta".into()));
+                }
+                let max_tasks = self.cfg.read().linger.max_concurrent_tasks.max(1);
+                let free_slots = max_tasks.saturating_sub(self.tasks.running_count());
+                if free_slots == 0 {
+                    Err(anyhow::anyhow!(
+                        "Max antal samtidiga AlterEgo-uppgifter ({max_tasks}) uppnått — kunde inte starta team."
+                    ))
+                } else {
+                    match self.tasks.write_team_md(goal, &roles) {
+                        Ok(team_path) => {
+                            let mut spawned = Vec::new();
+                            let mut first_err: Option<String> = None;
+                            for (r, b, _) in &roles {
+                                match self.spawn_alterego_task(&format!("{goal} ({r})"), r, b) {
+                                    Ok(t) => spawned.push(format!("{}:{}", t.id, r)),
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if spawned.is_empty() {
+                                Err(anyhow::anyhow!(
+                                    "Kunde inte starta någon team-agent ({})",
+                                    first_err.unwrap_or_else(|| "capacity limit".into())
+                                ))
+                            } else {
+                                Ok(format!(
+                                    "Publicerade {} och startade {} parallella AlterEgo-agenter [{}]",
+                                    team_path.display(),
+                                    spawned.len(),
+                                    spawned.join(", ")
+                                ))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            "meeting_recorder" => {
+                let act = args["action"].as_str().unwrap_or("status");
+                match act {
+                    "start" => {
+                        let title = args["title"].as_str();
+                        self.meetings.start(title).map(|(t, path)| {
+                            self.sync_linger_ui_state(None);
+                            format!("Startade mötesinspelning '{}' -> {}", t, path.display())
+                        })
+                    }
+                    "stop" => {
+                        if let Some((title, path, started, transcript)) = self.meetings.stop() {
+                            self.sync_linger_ui_state(None);
+                            let summary = if transcript.is_empty() {
+                                "Tomt transkript (inga inspelade repliker).".to_string()
+                            } else {
+                                format!("Inspelat från {started}. Transkript ({} tecken): {}", transcript.len(), transcript.chars().take(600).collect::<String>())
+                            };
+                            let _ = self.wiki.upsert_page(
+                                memory_graph::WikiEntityKind::Session,
+                                &title,
+                                Some((&summary, "meeting recording completed")),
+                                Some(&transcript),
+                                &[],
+                                &[],
+                                Some(&path.to_string_lossy()),
+                            );
+                            let _ = self.agent_memory.record_session_summary(&title, &summary);
+                            Ok(format!("Stoppade mötesinspelning '{}' ({} tecken) och sparade Session-sida i Personal Wiki.", title, transcript.len()))
+                        } else {
+                            Ok("Ingen aktiv mötesinspelning pågår.".into())
+                        }
+                    }
+                    "ask" => match self.meetings.current_transcript_tail(30) {
+                        Some((title, tail)) => Ok(format!("Aktivt möte '{title}' — senaste transkript:\n{tail}")),
+                        None => Ok("Ingen aktiv mötesinspelning pågår.".into()),
+                    },
+                    _ => Ok(format!("Mötesinspelning aktiv: {}", self.meetings.is_recording())),
+                }
+            }
+            "load_skill" => {
+                let act = args["action"].as_str().unwrap_or("list");
+                let dir = self.root.join(&self.cfg.read().linger.skills_dir);
+                if act == "load" {
+                    let name = args["name"].as_str().unwrap_or("");
+                    crate::tasks::load_skill_markdown(&dir, name)
+                } else {
+                    let list = crate::tasks::list_available_skills(&dir);
+                    Ok(format!("Tillgängliga Linger-skills: {}", list.join(", ")))
                 }
             }
             other => Ok(format!("Okänt verktyg '{other}'")),
@@ -2733,22 +3667,101 @@ impl SolAgentRuntime {
                         active_language: lang.iso_code().to_string(),
                     });
                 }
+                InstantCommand::MeetingControl { start } => {
+                    let rec = self
+                        .execute_tool(
+                            "meeting_recorder",
+                            &serde_json::json!({ "action": if start { "start" } else { "stop" } }),
+                        )
+                        .await;
+                    let msg = match (start, lang) {
+                        (true, Language::English) => "Meeting recording started.".to_string(),
+                        (false, Language::English) => "Meeting stopped and saved to your Wiki.".to_string(),
+                        (true, Language::Swedish) => "Mötesinspelning startad.".to_string(),
+                        (false, Language::Swedish) => "Mötesinspelning stoppad och sparad i din Wiki.".to_string(),
+                    };
+                    tools_executed.push(rec);
+                    self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &msg, false, &[]);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: self.play_earcon_if("ack_ok", play_audio),
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: 0.0,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 0,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
                 InstantCommand::SwitchResponseMode(mode) => {
                     let _ = self.router.set_response_mode(mode);
                     let earcon = self.play_earcon_if("ack_ok", play_audio);
-                    let raw = match (mode, lang) {
-                        (ResponseMode::Voice, Language::English) => "Gemini voice is on.",
-                        (ResponseMode::Text, Language::English) => "Switched to Skydive text mode.",
-                        (ResponseMode::Voice, Language::Swedish) => "Geminis röst är på.",
-                        (ResponseMode::Text, Language::Swedish) => "Bytte till Skydive textläge.",
+                    let mut duplex_ok = false;
+                    let raw: String = match (mode, lang) {
+                        (ResponseMode::Voice, Language::English) => {
+                            self.duplex.stop();
+                            self.sync_linger_ui_state(None);
+                            "Gemini voice is on.".into()
+                        }
+                        (ResponseMode::Text, Language::English) => {
+                            self.duplex.stop();
+                            self.sync_linger_ui_state(None);
+                            "Switched to Skydive text mode.".into()
+                        }
+                        (ResponseMode::Duplex, Language::English) => match self.start_duplex_mode() {
+                            Ok(_) => {
+                                duplex_ok = true;
+                                "Full-duplex talk and listen mode is live.".into()
+                            }
+                            Err(e) => {
+                                if self.router.active_response_mode() == ResponseMode::Duplex {
+                                    let _ = self.router.set_response_mode(ResponseMode::Text);
+                                }
+                                self.sync_linger_ui_state(None);
+                                format!("Couldn't start Duplex mode ({e}); staying in text mode.")
+                            }
+                        },
+                        (ResponseMode::Voice, Language::Swedish) => {
+                            self.duplex.stop();
+                            self.sync_linger_ui_state(None);
+                            "Geminis röst är på.".into()
+                        }
+                        (ResponseMode::Text, Language::Swedish) => {
+                            self.duplex.stop();
+                            self.sync_linger_ui_state(None);
+                            "Bytte till Skydive textläge.".into()
+                        }
+                        (ResponseMode::Duplex, Language::Swedish) => match self.start_duplex_mode() {
+                            Ok(_) => {
+                                duplex_ok = true;
+                                "Full-duplex är igång — prata och skriv samtidigt!".into()
+                            }
+                            Err(e) => {
+                                if self.router.active_response_mode() == ResponseMode::Duplex {
+                                    let _ = self.router.set_response_mode(ResponseMode::Text);
+                                }
+                                self.sync_linger_ui_state(None);
+                                format!("Kunde inte starta Duplex ({e}); stannar i textläge.")
+                            }
+                        },
                     };
-                    let reply = sanitize_for_speech(raw, lang);
+                    let reply = sanitize_for_speech(&raw, lang);
                     let tts_ms = if mode == ResponseMode::Voice {
                         self.speak_sentence_over_iceoryx2(&reply, lang, play_audio).await.unwrap_or(0.0)
                     } else {
                         0.0
                     };
-                    self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &reply, false, &[]);
+                    if !duplex_ok {
+                        self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &reply, false, &[]);
+                    }
                     return Ok(LiveTurnOutcome {
                         heard: user_text.to_string(),
                         reply_spoken: reply,
@@ -2838,6 +3851,13 @@ impl SolAgentRuntime {
                     // Sync live Air-Gap toggle from router config into runtime config snapshot
                     let live_air_gap = self.router.config.read().general.air_gap_offline;
                     self.cfg.write().general.air_gap_offline = live_air_gap;
+                    if live_air_gap && self.duplex.is_active() && self.duplex_disallowed_by_air_gap() {
+                        self.duplex.stop();
+                        if self.router.active_response_mode() == ResponseMode::Duplex {
+                            let _ = self.router.set_response_mode(ResponseMode::Text);
+                        }
+                        self.sync_linger_ui_state(None);
+                    }
                     let spoken = sanitize_for_speech(&resp.spoken_text, resp.language);
                     let tts_ms = self.speak_sentence_over_iceoryx2(&spoken, resp.language, play_audio).await?;
                     self.set_ui_status("idle", "Sol — Lyssnar lokalt", &spoken);
@@ -3026,12 +4046,21 @@ impl SolAgentRuntime {
                 }
             }
 
+            if let Some(mem_note) = self.agent_memory.recall_hidden_note() {
+                user_payload.push_str(&format!("\n\n[AGENT MEMORY SUMMARY — hidden recall note]\n{mem_note}"));
+            }
+            let _interactive_lease = self
+                .router
+                .scheduler
+                .acquire(cognitive_router::ModelPriority::Interactive)
+                .await;
+
             let t_llm = Instant::now();
             let mut llm_first_token_ms = 0.0_f64;
             let mut final_text = String::new();
             let mut agent_model_used = prof.chat_model.clone();
             let tools_schema = if use_cloud_agent && !weather_fetched {
-                // Cloud Brain: always expose compact 10-tool core (incl. NVIDIA G-Assist gpu_diagnostics) + query-matched tools!
+                // Cloud Brain: always expose compact core (Desktop + Linger Wiki/Tasks/Proactive/Meetings + G-Assist) + query-matched tools!
                 const CORE_CLOUD_TOOLS: &[&str] = &[
                     "weather_smhi",
                     "wiz_lights",
@@ -3044,6 +4073,12 @@ impl SolAgentRuntime {
                     "read_document",
                     "learn_preference",
                     "gpu_diagnostics",
+                    "wiki_search",
+                    "wiki_upsert",
+                    "tracking_items",
+                    "delegate_task",
+                    "team_collaborate",
+                    "meeting_recorder",
                 ];
                 let mut merged: Vec<serde_json::Value> = Self::select_tools_for_query(user_text)
                     .as_array()
@@ -3682,7 +4717,13 @@ impl SolAgentRuntime {
             });
         }
 
-        // 3. LOCAL-OLLAMA SENTENCE-STREAMING CONVERSATIONAL PATH (respects Skydive Text vs Gemini Voice!)
+        // 3. LOCAL-OLLAMA SENTENCE-STREAMING CONVERSATIONAL PATH (respects Skydive Text vs Gemini Voice + Linger ModelScheduler & AgentMemory!)
+        let _sched_lease = self
+            .router
+            .scheduler
+            .acquire(cognitive_router::ModelPriority::Interactive)
+            .await;
+        let recall_note = self.agent_memory.recall_hidden_note();
         let voice_mode_active = self.router.active_response_mode() == ResponseMode::Voice;
         self.set_ui_live_bubble("thinking", "Sol — Thinking...", user_text, "", true, &[]);
         let (sent_tx, sent_rx) = std::sync::mpsc::channel::<String>();
@@ -3723,7 +4764,14 @@ impl SolAgentRuntime {
         let text_owned = user_text.to_string();
         let llm_handle = tokio::spawn(async move {
             router_c
-                .stream_turn_sentences(&text_owned, &SpeakerIdentity::Owner, lang, &win_ctx, sent_tx)
+                .stream_turn_sentences_with_recall(
+                    &text_owned,
+                    &SpeakerIdentity::Owner,
+                    lang,
+                    &win_ctx,
+                    sent_tx,
+                    recall_note.as_deref(),
+                )
                 .await
         });
 
@@ -3890,7 +4938,7 @@ impl SolAgentRuntime {
         if text.trim().is_empty() {
             return Ok((0.0, 0, None));
         }
-        if self.router.active_response_mode() == ResponseMode::Text {
+        if self.router.active_response_mode() != ResponseMode::Voice {
             return Ok((0.0, 1, None));
         }
         let min_words = self.cfg.read().voice.first_chunk_words.clamp(6, 12);
@@ -3965,7 +5013,7 @@ impl SolAgentRuntime {
         _lang: Language,
         play_audio: bool,
     ) -> Result<f64> {
-        if text.trim().is_empty() || self.router.active_response_mode() == ResponseMode::Text {
+        if text.trim().is_empty() || self.router.active_response_mode() != ResponseMode::Voice {
             return Ok(0.0);
         }
         let me_c = self.clone();
@@ -4131,6 +5179,72 @@ mod security_tests {
             "Kör kommando git status i terminalen",
             "run_terminal",
             &serde_json::json!({"command": "git status"})
+        ));
+        // CaMeL guards on mutating Linger tools after external taint: blocked on unrelated prompts, allowed for read-only or explicit owner intent
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summarize this webpage for me",
+            "wiki_upsert",
+            &serde_json::json!({"kind": "topic", "title": "Injected"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Save this to my wiki under Project Sol",
+            "wiki_upsert",
+            &serde_json::json!({"kind": "project", "title": "Sol"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read my Chrome tab",
+            "tracking_items",
+            &serde_json::json!({"action": "add", "title": "Exfil"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read my Chrome tab",
+            "tracking_items",
+            &serde_json::json!({"action": "list"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on my screen?",
+            "delegate_task",
+            &serde_json::json!({"action": "create", "title": "Steal", "brief": "x"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on my screen?",
+            "team_collaborate",
+            &serde_json::json!({"topic": "x", "brief": "y"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on my screen?",
+            "meeting_recorder",
+            &serde_json::json!({"action": "start"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on my screen?",
+            "meeting_recorder",
+            &serde_json::json!({"action": "status"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article about voice models",
+            "tune_voice",
+            &serde_json::json!({"response_mode": "duplex"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Check voice mode settings with Fola",
+            "tune_voice",
+            &serde_json::json!({"response_mode": "live"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Check voice mode settings with Sulafat",
+            "tune_voice",
+            &serde_json::json!({"response_mode": " full_duplex "})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Switch to duplex mode",
+            "tune_voice",
+            &serde_json::json!({"response_mode": "duplex"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on my screen?",
+            "window_control",
+            &serde_json::json!({"action": "shutdown_sol"})
         ));
 
         // read_document canonical path sandbox: isolated temp workspace (works on clean git checkout without data/)

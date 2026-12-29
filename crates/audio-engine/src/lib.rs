@@ -644,6 +644,204 @@ fn play_pcm_mono_internal(
     })
 }
 
+/// Gapless continuous streaming PCM output player for Full-Duplex mode (Gemini Live / PersonaPlex):
+/// Keeps ONE WASAPI output stream open so consecutive 24 kHz chunks play with zero open/close stutter,
+/// feeds WebRTC AEC3 far-end tap live, and supports instant O(1) `.clear()` on barge-in without touching GLOBAL_AUDIO_STOP!
+pub struct StreamingPcmPlayer {
+    _stream: Option<cpal::Stream>,
+    queue: Arc<parking_lot::Mutex<std::collections::VecDeque<f32>>>,
+    alive: Arc<AtomicBool>,
+    dst_sr: u32,
+}
+
+impl StreamingPcmPlayer {
+    /// Opens a continuous WASAPI output stream without mutating `GLOBAL_AUDIO_STOP`
+    /// (caller clears stop flag atomically once start-vs-stop generation check succeeds).
+    pub fn open() -> Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("No default audio output device found for Duplex streaming")?;
+        let cfg = device.default_output_config()?;
+        let dst_sr = cfg.sample_rate();
+        let channels = cfg.channels() as usize;
+        let max_cap = dst_sr as usize * 4;
+        // Pre-allocate full 4s ring buffer so `push_mono` never reallocates under lock.
+        let queue: Arc<parking_lot::Mutex<std::collections::VecDeque<f32>>> =
+            Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(max_cap + 1)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let q_cb = queue.clone();
+        let alive_cb = alive.clone();
+
+        let mut tap_f32 = Vec::with_capacity(2048);
+        let mut tap_i16 = Vec::with_capacity(2048);
+        let hangover_cap = (dst_sr as usize) / 4; // 250 ms echo-tail hangover
+        let mut hangover_f32 = 0usize;
+        let mut hangover_i16 = 0usize;
+
+        let stream = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                cfg.into(),
+                move |out: &mut [f32], _| {
+                    if !alive_cb.load(Ordering::Acquire) || GLOBAL_AUDIO_STOP.load(Ordering::Acquire) {
+                        out.fill(0.0);
+                        hangover_f32 = 0;
+                        SPEAKER_ACTIVE.store(false, Ordering::Release);
+                        if let Some(mut q) = q_cb.try_lock() {
+                            q.clear();
+                        }
+                        return;
+                    }
+                    tap_f32.clear();
+                    let mut had_audio = false;
+                    if let Some(mut q) = q_cb.try_lock() {
+                        for frame in out.chunks_mut(channels.max(1)) {
+                            let s = match q.pop_front() {
+                                Some(v) => {
+                                    had_audio = true;
+                                    v.clamp(-1.0, 1.0)
+                                }
+                                None => 0.0,
+                            };
+                            for ch in frame.iter_mut() {
+                                *ch = s;
+                            }
+                            tap_f32.push(s);
+                        }
+                    } else {
+                        out.fill(0.0);
+                    }
+                    if had_audio {
+                        hangover_f32 = hangover_cap;
+                        SPEAKER_ACTIVE.store(true, Ordering::Release);
+                    } else if hangover_f32 > 0 {
+                        hangover_f32 = hangover_f32.saturating_sub(out.len() / channels.max(1));
+                        SPEAKER_ACTIVE.store(hangover_f32 > 0, Ordering::Release);
+                    } else {
+                        SPEAKER_ACTIVE.store(false, Ordering::Release);
+                    }
+                    if (had_audio || hangover_f32 > 0) && !tap_f32.is_empty() {
+                        push_far_end_samples(&tap_f32, dst_sr);
+                    }
+                },
+                |err| eprintln!("[audio-engine] Duplex output error: {err}"),
+                None,
+            )?,
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                cfg.into(),
+                move |out: &mut [i16], _| {
+                    if !alive_cb.load(Ordering::Acquire) || GLOBAL_AUDIO_STOP.load(Ordering::Acquire) {
+                        out.fill(0);
+                        hangover_i16 = 0;
+                        SPEAKER_ACTIVE.store(false, Ordering::Release);
+                        if let Some(mut q) = q_cb.try_lock() {
+                            q.clear();
+                        }
+                        return;
+                    }
+                    tap_i16.clear();
+                    let mut had_audio = false;
+                    if let Some(mut q) = q_cb.try_lock() {
+                        for frame in out.chunks_mut(channels.max(1)) {
+                            let s = match q.pop_front() {
+                                Some(v) => {
+                                    had_audio = true;
+                                    v.clamp(-1.0, 1.0)
+                                }
+                                None => 0.0,
+                            };
+                            let v = (s * 32767.0) as i16;
+                            for ch in frame.iter_mut() {
+                                *ch = v;
+                            }
+                            tap_i16.push(s);
+                        }
+                    } else {
+                        out.fill(0);
+                    }
+                    if had_audio {
+                        hangover_i16 = hangover_cap;
+                        SPEAKER_ACTIVE.store(true, Ordering::Release);
+                    } else if hangover_i16 > 0 {
+                        hangover_i16 = hangover_i16.saturating_sub(out.len() / channels.max(1));
+                        SPEAKER_ACTIVE.store(hangover_i16 > 0, Ordering::Release);
+                    } else {
+                        SPEAKER_ACTIVE.store(false, Ordering::Release);
+                    }
+                    if (had_audio || hangover_i16 > 0) && !tap_i16.is_empty() {
+                        push_far_end_samples(&tap_i16, dst_sr);
+                    }
+                },
+                |err| eprintln!("[audio-engine] Duplex output error: {err}"),
+                None,
+            )?,
+            other => anyhow::bail!("Unsupported output sample format: {other:?}"),
+        };
+        stream.play()?;
+        Ok(Self {
+            _stream: Some(stream),
+            queue,
+            alive,
+            dst_sr,
+        })
+    }
+
+    /// Appends mono PCM samples (linearly resampled OUTSIDE lock from `src_sr` -> WASAPI rate), capped at 4s.
+    pub fn push_mono(&self, pcm: &[f32], src_sr: u32) {
+        if pcm.is_empty() || GLOBAL_AUDIO_STOP.load(Ordering::Acquire) {
+            return;
+        }
+        let max_cap = self.dst_sr as usize * 4;
+        if src_sr == self.dst_sr {
+            let mut q = self.queue.lock();
+            for &s in pcm {
+                if q.len() >= max_cap {
+                    q.pop_front();
+                }
+                q.push_back(s);
+            }
+        } else {
+            let out_len = ((pcm.len() as u64 * self.dst_sr as u64) / src_sr.max(1) as u64).max(1) as usize;
+            let ratio = (pcm.len().saturating_sub(1)) as f64 / (out_len.saturating_sub(1).max(1)) as f64;
+            let mut resampled = Vec::with_capacity(out_len);
+            for i in 0..out_len {
+                let pos = i as f64 * ratio;
+                let idx = (pos as usize).min(pcm.len() - 1);
+                let next = (idx + 1).min(pcm.len() - 1);
+                let frac = (pos - idx as f64) as f32;
+                resampled.push(pcm[idx] * (1.0 - frac) + pcm[next] * frac);
+            }
+            let mut q = self.queue.lock();
+            for s in resampled {
+                if q.len() >= max_cap {
+                    q.pop_front();
+                }
+                q.push_back(s);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Some(mut q) = self.queue.try_lock() {
+            q.clear();
+        } else {
+            self.queue.lock().clear();
+        }
+        SPEAKER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for StreamingPcmPlayer {
+    fn drop(&mut self) {
+        // 1. Mark dead FIRST so any in-flight WASAPI callback zeroes hangover & SPEAKER_ACTIVE.
+        self.alive.store(false, Ordering::Release);
+        self.clear();
+        // 2. Drop/join WASAPI RT stream thread BEFORE final SPEAKER_ACTIVE reset!
+        self._stream.take();
+        SPEAKER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod audio_v2_tests {
     use super::*;

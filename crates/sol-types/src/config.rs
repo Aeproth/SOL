@@ -20,6 +20,8 @@ pub struct SolConfig {
     pub feedback: FeedbackConfig,
     #[serde(default)]
     pub dictation: DictationConfig,
+    #[serde(default)]
+    pub linger: LingerConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +221,102 @@ pub struct VoiceConfig {
     pub true_peak_ceiling_db: f32,
     #[serde(default = "default_voice_ref")]
     pub active_ref: String,
+    #[serde(default)]
+    pub personaplex: PersonaPlexConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonaPlexConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `"gemini_live"` (default: zero local VRAM, works on 8 GB RTX 3060 Ti) or `"personaplex"` (remote/WSL2 Moshi WS server).
+    #[serde(default = "default_duplex_backend")]
+    pub duplex_backend: String,
+    #[serde(default = "default_personaplex_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_personaplex_voice")]
+    pub voice_prompt: String,
+    #[serde(default = "default_gemini_live_model")]
+    pub gemini_live_model: String,
+    #[serde(default = "default_gemini_duplex_model")]
+    pub gemini_duplex_model: String,
+    #[serde(default = "default_live_voice")]
+    pub gemini_live_voice: String,
+}
+
+fn default_duplex_backend() -> String { "gemini_live".into() }
+fn default_personaplex_endpoint() -> String { "wss://127.0.0.1:8998/api/chat".into() }
+fn default_personaplex_voice() -> String { "NATF2.pt".into() }
+fn default_gemini_live_model() -> String { "gemini-live-1".into() }
+fn default_gemini_duplex_model() -> String { "gemini-live-duplex-1".into() }
+fn default_live_voice() -> String { "Fola".into() }
+
+impl Default for PersonaPlexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            duplex_backend: default_duplex_backend(),
+            endpoint: default_personaplex_endpoint(),
+            voice_prompt: default_personaplex_voice(),
+            gemini_live_model: default_gemini_live_model(),
+            gemini_duplex_model: default_gemini_duplex_model(),
+            gemini_live_voice: default_live_voice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LingerConfig {
+    #[serde(default = "default_wiki_dir")]
+    pub wiki_dir: String,
+    #[serde(default = "default_agent_memory_dir")]
+    pub agent_memory_dir: String,
+    #[serde(default = "default_proactive_dir")]
+    pub proactive_dir: String,
+    #[serde(default = "default_playground_dir")]
+    pub playground_dir: String,
+    #[serde(default = "default_meetings_dir")]
+    pub meetings_dir: String,
+    #[serde(default = "default_skills_dir")]
+    pub skills_dir: String,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_hours_start: u32,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_hours_end: u32,
+    #[serde(default = "default_true")]
+    pub dreaming_enabled: bool,
+    #[serde(default)]
+    pub polystrata_endpoint: String,
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: usize,
+}
+
+fn default_wiki_dir() -> String { "data/wiki".into() }
+fn default_agent_memory_dir() -> String { "data/agent-memory".into() }
+fn default_proactive_dir() -> String { "data/proactive".into() }
+fn default_playground_dir() -> String { "data/playground".into() }
+fn default_meetings_dir() -> String { "data/meetings".into() }
+fn default_skills_dir() -> String { "config/skills".into() }
+fn default_quiet_start() -> u32 { 22 }
+fn default_quiet_end() -> u32 { 8 }
+fn default_max_concurrent_tasks() -> usize { 4 }
+
+impl Default for LingerConfig {
+    fn default() -> Self {
+        Self {
+            wiki_dir: default_wiki_dir(),
+            agent_memory_dir: default_agent_memory_dir(),
+            proactive_dir: default_proactive_dir(),
+            playground_dir: default_playground_dir(),
+            meetings_dir: default_meetings_dir(),
+            skills_dir: default_skills_dir(),
+            quiet_hours_start: default_quiet_start(),
+            quiet_hours_end: default_quiet_end(),
+            dreaming_enabled: true,
+            polystrata_endpoint: String::new(),
+            max_concurrent_tasks: default_max_concurrent_tasks(),
+        }
+    }
 }
 
 fn default_first_chunk_words() -> usize { 7 }

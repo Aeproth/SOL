@@ -637,6 +637,7 @@ pub enum ResponseMode {
     #[default]
     Text,
     Voice,
+    Duplex,
 }
 
 impl ResponseMode {
@@ -644,6 +645,7 @@ impl ResponseMode {
         match self {
             ResponseMode::Text => "text",
             ResponseMode::Voice => "voice",
+            ResponseMode::Duplex => "duplex",
         }
     }
 
@@ -651,6 +653,7 @@ impl ResponseMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "skydive_text" | "silent" | "chat" => Some(ResponseMode::Text),
             "voice" | "gemini_voice" | "speech" | "audio" | "röst" | "rost" => Some(ResponseMode::Voice),
+            "duplex" | "full_duplex" | "full-duplex" | "live" | "personaplex" => Some(ResponseMode::Duplex),
             _ => None,
         }
     }
@@ -707,6 +710,23 @@ impl ResponseMode {
             "använd text",
             "stäng av röst",
         ];
+        const DUPLEX_PHRASES: &[&str] = &[
+            "switch to duplex",
+            "duplex mode",
+            "full duplex",
+            "enable duplex",
+            "turn on duplex",
+            "personaplex mode",
+            "use personaplex",
+            "talk and listen at the same time",
+            "byt till duplex",
+            "duplexläge",
+            "aktivera duplex",
+            "prata och lyssna samtidigt",
+        ];
+        if DUPLEX_PHRASES.iter().any(|p| low.contains(p)) {
+            return Some(ResponseMode::Duplex);
+        }
         if VOICE_PHRASES.iter().any(|p| low.contains(p)) {
             return Some(ResponseMode::Voice);
         }
@@ -727,6 +747,8 @@ mod response_mode_tests {
         assert_eq!(ResponseMode::detect_explicit_switch("Hej Sol, svara med röst"), Some(ResponseMode::Voice));
         assert_eq!(ResponseMode::detect_explicit_switch("Switch to text"), Some(ResponseMode::Text));
         assert_eq!(ResponseMode::detect_explicit_switch("Byt till textläge"), Some(ResponseMode::Text));
+        assert_eq!(ResponseMode::detect_explicit_switch("Switch to duplex"), Some(ResponseMode::Duplex));
+        assert_eq!(ResponseMode::detect_explicit_switch("Aktivera duplex"), Some(ResponseMode::Duplex));
         assert_eq!(ResponseMode::detect_explicit_switch("Why is text mode faster than voice?"), None);
         assert_eq!(
             ResponseMode::detect_explicit_switch("I was wondering if we should keep voice mode or text mode when studying late at night"),

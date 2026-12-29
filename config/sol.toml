@@ -208,3 +208,25 @@ frosted_glass = true
 stealth_exclude_from_capture = true # WDA_EXCLUDEFROMCAPTURE (#265)
 dynamic_island_dock = "top_center"
 circadian_warmth = true             # Subtle eye-rest night warmth (#654)
+
+[voice.personaplex]
+enabled = true
+duplex_backend = "gemini_live"      # "gemini_live" (0 MiB local VRAM, Free Tier) or "personaplex" (remote/WSL2 Moshi WS)
+endpoint = "wss://127.0.0.1:8998/api/chat"
+voice_prompt = "NATF2.pt"
+gemini_live_model = "gemini-live-1"
+gemini_duplex_model = "gemini-live-duplex-1"
+gemini_live_voice = "Fola"
+
+[linger]
+wiki_dir = "data/wiki"
+agent_memory_dir = "data/agent-memory"
+proactive_dir = "data/proactive"
+playground_dir = "data/playground"
+meetings_dir = "data/meetings"
+skills_dir = "config/skills"
+quiet_hours_start = 22
+quiet_hours_end = 8
+dreaming_enabled = true
+polystrata_endpoint = ""            # Optional local PolyStrata/llama.cpp OpenAI-compatible server URL
+max_concurrent_tasks = 4

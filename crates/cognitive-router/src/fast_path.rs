@@ -37,6 +37,7 @@ pub enum InstantCommand {
     GlobalPanicStop,
     StopSpeaking,
     ShutdownSol,
+    MeetingControl { start: bool },
 }
 
 /// UTF-8-safe case-insensitive span search returning exact char-boundary `(start, end)` byte offsets in `haystack`.
@@ -439,6 +440,24 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         }
         if low.contains("festläge") || low.contains("party-ljus") {
             return Some(InstantCommand::WizLights { target: "all".into(), on: true, scene: Some("party".into()), dimming: Some(75) });
+        }
+    }
+
+    // Linger Meeting Recorder instant toggle (<1 ms)
+    if !is_question && word_count <= 8 {
+        if low.contains("starta mötesinspelning")
+            || low.contains("spela in möte")
+            || low.contains("start meeting recording")
+            || low.contains("record meeting")
+        {
+            return Some(InstantCommand::MeetingControl { start: true });
+        }
+        if low.contains("stoppa mötesinspelning")
+            || low.contains("avsluta mötesinspelning")
+            || low.contains("stop meeting recording")
+            || low.contains("end meeting recording")
+        {
+            return Some(InstantCommand::MeetingControl { start: false });
         }
     }
 

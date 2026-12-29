@@ -1,5 +1,6 @@
 mod dpapi;
 mod gpu_guard;
+mod tasks;
 mod tools;
 mod verify;
 
@@ -44,6 +45,8 @@ enum Commands {
     Tui,
     /// Run 1-second hardware, VRAM, Gemini Voice, Ollama, WiZ & DPAPI self-diagnostics (#25, #495)
     Doctor,
+    /// Linger Model Autopilot: analyze GPU/VRAM/RAM and recommend optimal local (PolyStrata) + cloud + Duplex models
+    Autopilot,
     /// Interactive Windows DPAPI encrypted setup for optional Gemini/Gmail/Discord keys
     Setup,
     /// Enroll your own microphone voice for Biometric Voice Lock
@@ -92,6 +95,35 @@ async fn main() -> Result<()> {
     let hw = sample_hardware_telemetry(&cfg.hardware, cfg.general.air_gap_offline);
 
     match cli.command {
+        Commands::Autopilot => {
+            println!("=== SOL + LINGER MODEL AUTOPILOT ===");
+            println!(
+                "Detected Hardware: {} ({} MiB VRAM total, {} MiB free) | {} GB RAM",
+                hw.gpu_name, hw.vram_total_mib, hw.vram_free_mib, hw.ram_total_gb
+            );
+            let poly = cfg.linger.polystrata_endpoint.trim();
+            let poly_slots = if !poly.is_empty() {
+                let c = reqwest::Client::new();
+                cognitive_router::ModelScheduler::probe_polystrata_slots(&c, poly).await
+            } else {
+                None
+            };
+            println!(
+                "PolyStrata BYOK:   {} (slots={:?})",
+                if poly.is_empty() { "(not configured — set [linger].polystrata_endpoint in config/sol.toml)" } else { poly },
+                poly_slots
+            );
+            if hw.vram_total_mib >= 20_000 {
+                println!("Recommended Local: Qwen4-35B-A3B UD-Q4_K_XL (256K BasinKV, ~131-191 tok/s) + local NVIDIA PersonaPlex-7B");
+            } else if hw.vram_total_mib >= 8_000 && hw.ram_total_gb >= 32 {
+                println!("Recommended Local: Inkling 2 Mini UD-Q3_K_XL (~50 tok/s) or Qwen4-35B-A3B UD-Q3_K_XL (BasinKV)");
+                println!("Recommended Duplex: Gemini Live 1 / Duplex 1 (0 MiB local VRAM; PersonaPlex-7B needs 16-24 GB VRAM)");
+            } else {
+                println!("Recommended Brain: Gemini Cloud Brain (gemini-3.5-flash-lite, 0 MiB local VRAM) + Ollama sol:latest offline fallback");
+                println!("Recommended Local (PolyStrata 8GB+16GB): Qwen4-35B-A3B UD-IQ2_XS (peak ~6.1 GiB VRAM) or Qwen3.5:4b");
+                println!("Recommended Duplex: Gemini Live 1 (`gemini-live-1`, 0 MiB local VRAM) — PersonaPlex-7B needs 16-24 GB VRAM (remote/WSL2 adapter ready in config/sol.toml)");
+            }
+        }
         Commands::Doctor => {
             println!("=== SOL DOCTOR (1-Second Self-Diagnostics) ===");
             println!("Workspace:   {}", root.display());
@@ -323,6 +355,53 @@ async fn main() -> Result<()> {
                 vram_orch.clone(),
             ));
 
+            // If persisted mode on boot was Duplex, auto-start Duplex cleanly (or revert cleanly to Text on error!)
+            if router.active_response_mode() == sol_types::ResponseMode::Duplex
+                && let Err(e) = agent.start_duplex_mode()
+            {
+                eprintln!("[duplex] Auto-start on boot failed ({e}); reverting cleanly to Text mode.");
+                let _ = router.set_response_mode(sol_types::ResponseMode::Text);
+                agent.sync_linger_ui_state(None);
+            }
+
+            // Linger Proactive "Another Me" + Quiet Hours (22:00-08:00) + Agent Memory Consolidation loop
+            {
+                let pro_agent = agent.clone();
+                tokio::spawn(async move {
+                    let mut ticks = 0u64;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        ticks += 1;
+                        let (q_start, q_end, dreaming_on) = {
+                            let l = &pro_agent.cfg.read().linger;
+                            (l.quiet_hours_start, l.quiet_hours_end, l.dreaming_enabled)
+                        };
+                        let hr = chrono::Timelike::hour(&chrono::Local::now());
+                        if let Ok(due) = pro_agent.proactive.collect_due_wakes(q_start, q_end, hr)
+                            && !due.is_empty()
+                        {
+                            for item in &due {
+                                println!("[proactive] Wake fired -> Reminder: {} (urgent={})", item.title, item.urgent);
+                            }
+                            // Never leak raw reminder titles to unauthenticated `/api/ui-state`!
+                            let badge = if due.len() == 1 {
+                                "1 reminder due".to_string()
+                            } else {
+                                format!("{} reminders due", due.len())
+                            };
+                            pro_agent.sync_linger_ui_state(Some(&badge));
+                        }
+                        if dreaming_on
+                            && ticks.is_multiple_of(15)
+                            && let Ok(added) = pro_agent.agent_memory.consolidate()
+                            && added > 0
+                        {
+                            println!("[agent-memory] Consolidated {added} new memories into summary.md");
+                        }
+                    }
+                });
+            }
+
             // Shared global hotkey state for cjpais/Handy Dictation (configurable hotkey & hold/toggle mode!) & Global Panic Stop (Pause / Ctrl+Shift+Space)
             let dictation_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
@@ -481,6 +560,58 @@ async fn main() -> Result<()> {
                 if !check_pin(&headers, &pin) {
                     return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
                 }
+                // Simultaneous Write + Listen: if Duplex mode is active and this isn't a mode-switch/shutdown command,
+                // send typed text immediately over the live full-duplex stream without blocking on `turn_lock`!
+                let instant_check = cognitive_router::match_instant_command(&req.text);
+                let is_control_cmd = matches!(
+                    instant_check,
+                    Some(
+                        cognitive_router::InstantCommand::SwitchResponseMode(_)
+                            | cognitive_router::InstantCommand::ShutdownSol
+                            | cognitive_router::InstantCommand::GlobalPanicStop
+                            | cognitive_router::InstantCommand::StopSpeaking
+                            | cognitive_router::InstantCommand::MeetingControl { .. }
+                            | cognitive_router::InstantCommand::ToggleAirGap { .. }
+                    )
+                );
+                if agent.duplex.is_active() && agent.duplex_disallowed_by_air_gap() {
+                    agent.duplex.stop();
+                    if agent.router.active_response_mode() == sol_types::ResponseMode::Duplex {
+                        let _ = agent.router.set_response_mode(sol_types::ResponseMode::Text);
+                    }
+                    agent.sync_linger_ui_state(None);
+                }
+                if agent.duplex.is_connected() && !is_control_cmd {
+                    if !agent.duplex.supports_mid_session_text() {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "Active Duplex backend is voice-only; speak directly or switch to gemini-live-1 / Text mode.",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    // Only arm `expect_interrupt` if the model is actively speaking right now!
+                    let expect_interrupt = agent.duplex_model_speaking.load(std::sync::atomic::Ordering::Acquire);
+                    *agent.duplex_last_user_text.write() = (req.text.clone(), expect_interrupt);
+                    if let Err(e) = agent.duplex.send_text_immediate(&req.text) {
+                        *agent.duplex_last_user_text.write() = (String::new(), false);
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+                    }
+                    agent.meetings.append_utterance("Levi (typed)", &req.text);
+                    return Json(serde_json::json!({
+                        "ok": true,
+                        "duplex_injected": true,
+                        "heard": req.text,
+                        "reply_spoken": "(streamed live over Duplex)",
+                        "model_used": "gemini-live-duplex",
+                        "total_turn_ms": 1.0,
+                    }))
+                    .into_response();
+                }
+                // In standard Text/Voice mode, typing while Sol is speaking interrupts playback immediately!
+                audio_engine::request_audio_stop();
                 match agent.process_live_turn(&req.text, req.play_audio).await {
                     Ok(out) => {
                         let tool_names: Vec<&str> = out.tools_executed.iter().map(|t| t.tool.as_str()).collect();
@@ -620,23 +751,56 @@ async fn main() -> Result<()> {
                     return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
                 }
                 let Some(mode) = sol_types::ResponseMode::from_str_loose(&req.mode) else {
-                    return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "mode must be 'text' or 'voice'"}))).into_response();
+                    return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "mode must be 'text', 'voice', or 'duplex'"}))).into_response();
                 };
                 if let Err(e) = agent.router.set_response_mode(mode) {
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
                 }
+                let mut duplex_note = String::new();
+                if mode == sol_types::ResponseMode::Duplex {
+                    match agent.start_duplex_mode() {
+                        Ok(n) => duplex_note = n,
+                        Err(e) => {
+                            let still_duplex = agent.router.active_response_mode() == sol_types::ResponseMode::Duplex;
+                            if still_duplex {
+                                let _ = agent.router.set_response_mode(sol_types::ResponseMode::Text);
+                                agent.sync_linger_ui_state(Some("Duplex unavailable"));
+                            } else {
+                                agent.sync_linger_ui_state(None);
+                            }
+                            let actual_mode = agent.router.active_response_mode();
+                            let voice_now = agent.router.active_gemini_voice_name();
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({
+                                    "ok": false,
+                                    "error": e.to_string(),
+                                    "response_mode": actual_mode.as_str(),
+                                    "gemini_voice": voice_now,
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                } else {
+                    agent.duplex.stop();
+                    agent.sync_linger_ui_state(None);
+                }
                 if let Some(vn) = req.voice_name.as_deref() {
                     agent.router.set_gemini_voice_name(vn);
                 }
+                // Read authoritative live mode (never overwrite an asynchronous Duplex disconnect fallback with stale `mode`!)
+                let actual_mode = agent.router.active_response_mode();
                 let voice_now = agent.router.active_gemini_voice_name();
                 if let Some(obj) = agent.pwa_state.ui_state.write().as_object_mut() {
-                    obj.insert("response_mode".into(), serde_json::json!(mode.as_str()));
+                    obj.insert("response_mode".into(), serde_json::json!(actual_mode.as_str()));
                     obj.insert("gemini_voice".into(), serde_json::json!(voice_now));
                 }
                 Json(serde_json::json!({
                     "ok": true,
-                    "response_mode": mode.as_str(),
+                    "response_mode": actual_mode.as_str(),
                     "gemini_voice": voice_now,
+                    "duplex": duplex_note,
                 }))
                 .into_response()
             }
@@ -692,6 +856,102 @@ async fn main() -> Result<()> {
                 .into_response()
             }
 
+            async fn wiki_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let pages: Vec<serde_json::Value> = agent
+                    .wiki
+                    .list_pages()
+                    .into_iter()
+                    .map(|(k, slug, p)| serde_json::json!({ "kind": k.label(), "slug": slug, "path": p.to_string_lossy() }))
+                    .collect();
+                Json(serde_json::json!({ "ok": true, "pages": pages })).into_response()
+            }
+            async fn wiki_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let action = body["action"].as_str().unwrap_or("search");
+                let rec = if action == "upsert" {
+                    agent.execute_tool_with_ui("wiki_upsert", &body, false).await
+                } else {
+                    agent.execute_tool_with_ui("wiki_search", &body, false).await
+                };
+                let ok = !rec.result.starts_with("Verktygsfel");
+                Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms })).into_response()
+            }
+            async fn tasks_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                Json(serde_json::json!({
+                    "ok": true,
+                    "running": agent.tasks.running_count(),
+                    "tasks": agent.tasks.list_tasks(),
+                }))
+                .into_response()
+            }
+            async fn tasks_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let tool = if body["action"].as_str() == Some("team") { "team_collaborate" } else { "delegate_task" };
+                let rec = agent.execute_tool_with_ui(tool, &body, false).await;
+                let ok = !rec.result.starts_with("Verktygsfel");
+                Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms })).into_response()
+            }
+            async fn proactive_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                Json(serde_json::json!({
+                    "ok": true,
+                    "items": agent.proactive.load_items(),
+                    "guideline": agent.proactive.load_guideline(),
+                    "meeting_recording": agent.meetings.is_recording(),
+                }))
+                .into_response()
+            }
+            async fn proactive_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let rec = agent.execute_tool_with_ui("tracking_items", &body, false).await;
+                let ok = !rec.result.starts_with("Verktygsfel");
+                Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms })).into_response()
+            }
+            async fn duplex_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                Json(serde_json::json!({ "ok": true, "duplex": agent.duplex.status() })).into_response()
+            }
+
             let app = build_pwa_router(state).merge(
                 axum::Router::new()
                     .route("/api/live-turn", post(live_turn_handler))
@@ -702,6 +962,10 @@ async fn main() -> Result<()> {
                     .route("/api/voice-id", post(voice_id_handler))
                     .route("/api/screen-hint", post(screen_hint_handler))
                     .route("/api/vram-status", axum::routing::get(vram_status_handler))
+                    .route("/api/wiki", axum::routing::get(wiki_get_handler).post(wiki_post_handler))
+                    .route("/api/tasks", axum::routing::get(tasks_get_handler).post(tasks_post_handler))
+                    .route("/api/proactive", axum::routing::get(proactive_get_handler).post(proactive_post_handler))
+                    .route("/api/duplex", axum::routing::get(duplex_get_handler))
                     .with_state((agent, pin)),
             );
             let listener = tokio::net::TcpListener::bind(&cfg.integrations.pwa_bind).await?;
@@ -1040,6 +1304,25 @@ fn run_live_voice_loop(
             continue;
         }
 
+        // B0. Full-Duplex Simultaneous Talk + Listen streaming (Gemini Live / NVIDIA PersonaPlex):
+        // Enforces Air-Gap Offline even mid-handshake (`is_active()`) and runs continuous WebRTC AEC3 once connected!
+        if agent.duplex.is_active() {
+            let disallowed = agent.duplex_disallowed_by_air_gap();
+            if agent.router.active_response_mode() != sol_types::ResponseMode::Duplex || disallowed {
+                agent.duplex.stop();
+                if disallowed && agent.router.active_response_mode() == sol_types::ResponseMode::Duplex {
+                    let _ = agent.router.set_response_mode(sol_types::ResponseMode::Text);
+                }
+                agent.sync_linger_ui_state(None);
+            } else if agent.duplex.is_connected() {
+                let cleaned = aec3.process_capture(&chunk);
+                if !cleaned.is_empty() {
+                    agent.duplex.send_mic_f32(&cleaned, mic_sr);
+                }
+                continue;
+            }
+        }
+
         // B. Full-Duplex Pure-Rust WebRTC AEC3 (`sonora`) running LIVE while SOL speaks:
         //    Subtracts SOL's speaker audio in frequency domain, bridges 90 ms silent plosives, ignores brief
         //    backchannel nods via `evaluate_turn_4way(true, ...)`, and seeds `utt_buf` directly on BargeIn
@@ -1259,6 +1542,7 @@ fn run_live_voice_loop(
                     agent.set_ui_status("idle", "Sol — Lyssnar lokalt", &last_reply.read());
                     continue;
                 }
+                agent.meetings.append_utterance("Levi", &clean_text);
                 // Act on 4-way TurnJudge BEFORE clearing `utt_buf`: hold floor briefly (900 ms) only on true mid-thought hesitation!
                 let turn_dec = speech_gate::evaluate_turn_4way(
                     false,

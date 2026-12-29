@@ -26,11 +26,11 @@ const ACCENT_SOLAR: egui::Color32 = egui::Color32::from_rgb(232, 168, 90);
 const ACCENT_LISTEN: egui::Color32 = egui::Color32::from_rgb(124, 183, 245);
 const ACCENT_WORK: egui::Color32 = egui::Color32::from_rgb(124, 212, 168);
 
-const PILL_W: f32 = 168.0;
+const PILL_W: f32 = 176.0;
 const PILL_H: f32 = 48.0;
-const EXPANDED_W: f32 = 408.0;
-const EXPANDED_H_COMPACT: f32 = 260.0;
-const EXPANDED_H_MIXER: f32 = 400.0;
+const EXPANDED_W: f32 = 432.0;
+const EXPANDED_H_COMPACT: f32 = 268.0;
+const EXPANDED_H_MIXER: f32 = 408.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SavedUiLayout {
@@ -66,6 +66,11 @@ struct LiveUiSnapshot {
     move_seq: u64,
     target_pos: Option<[i32; 2]>,
     shutdown: bool,
+    running_tasks: usize,
+    meeting_recording: bool,
+    duplex_active: bool,
+    duplex_backend: String,
+    proactive_alert: String,
 }
 
 impl Default for LiveUiSnapshot {
@@ -87,6 +92,11 @@ impl Default for LiveUiSnapshot {
             move_seq: 0,
             target_pos: None,
             shutdown: false,
+            running_tasks: 0,
+            meeting_recording: false,
+            duplex_active: false,
+            duplex_backend: String::new(),
+            proactive_alert: String::new(),
         }
     }
 }
@@ -273,7 +283,16 @@ impl SolDynamicIslandApp {
                             if v["shutdown"].as_bool() == Some(true) {
                                 g.shutdown = true;
                             }
-                            is_active = g.streaming || !matches!(g.state, UiPillState::Idle);
+                            g.running_tasks = v["running_tasks"].as_u64().unwrap_or(0) as usize;
+                            g.meeting_recording = v["meeting_recording"].as_bool().unwrap_or(false);
+                            g.duplex_active = v["duplex_active"].as_bool().unwrap_or(false);
+                            if let Some(db) = v["duplex_backend"].as_str() {
+                                g.duplex_backend = db.to_string();
+                            }
+                            if let Some(pa) = v["proactive_alert"].as_str() {
+                                g.proactive_alert = pa.to_string();
+                            }
+                            is_active = g.streaming || g.duplex_active || !matches!(g.state, UiPillState::Idle);
                         }
                     }
                 } else if let Ok(mut g) = sync_bg.lock() {
@@ -493,13 +512,11 @@ impl SolDynamicIslandApp {
             UiPillState::Listening => ACCENT_LISTEN,
             UiPillState::Working => ACCENT_WORK,
             UiPillState::Speaking | UiPillState::Thinking => ACCENT_SOLAR,
-            _ => {
-                if self.snap.response_mode == ResponseMode::Voice {
-                    ACCENT_SOLAR
-                } else {
-                    TEXT_PRIMARY
-                }
-            }
+            _ => match self.snap.response_mode {
+                ResponseMode::Voice => ACCENT_SOLAR,
+                ResponseMode::Duplex => ACCENT_WORK,
+                ResponseMode::Text => TEXT_PRIMARY,
+            },
         }
     }
 
@@ -761,7 +778,7 @@ impl eframe::App for SolDynamicIslandApp {
                                         self.toggle_language();
                                     }
 
-                                    let is_voice = self.snap.response_mode == ResponseMode::Voice;
+                                    let mode = self.snap.response_mode;
                                     egui::Frame::NONE
                                         .fill(BG_RAISED)
                                         .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
@@ -769,60 +786,82 @@ impl eframe::App for SolDynamicIslandApp {
                                         .inner_margin(egui::Margin::same(2))
                                         .show(ui, |ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
+                                            let d_btn = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Duplex")
+                                                            .color(if mode == ResponseMode::Duplex { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
+                                                            .size(10.5),
+                                                    )
+                                                    .fill(if mode == ResponseMode::Duplex { ACCENT_WORK } else { egui::Color32::TRANSPARENT })
+                                                    .stroke(egui::Stroke::NONE)
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(46.0, 20.0)),
+                                                )
+                                                .on_hover_text("Full-Duplex: Talk/Write & Listen simultaneously (Gemini Live / PersonaPlex)");
+                                            over_control |= d_btn.hovered() || d_btn.is_pointer_button_down_on();
+                                            if d_btn.clicked() && mode != ResponseMode::Duplex {
+                                                self.toggle_mode(ResponseMode::Duplex);
+                                            }
                                             let v_btn = ui
                                                 .add(
                                                     egui::Button::new(
                                                         egui::RichText::new("Voice")
-                                                            .color(if is_voice { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
-                                                            .size(11.0),
+                                                            .color(if mode == ResponseMode::Voice { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
+                                                            .size(10.5),
                                                     )
-                                                    .fill(if is_voice { ACCENT_SOLAR } else { egui::Color32::TRANSPARENT })
+                                                    .fill(if mode == ResponseMode::Voice { ACCENT_SOLAR } else { egui::Color32::TRANSPARENT })
                                                     .stroke(egui::Stroke::NONE)
                                                     .corner_radius(egui::CornerRadius::same(6))
-                                                    .min_size(egui::vec2(44.0, 20.0)),
+                                                    .min_size(egui::vec2(40.0, 20.0)),
                                                 )
                                                 .on_hover_text("Direct Gemini Voice");
                                             over_control |= v_btn.hovered() || v_btn.is_pointer_button_down_on();
-                                            if v_btn.clicked() && !is_voice {
+                                            if v_btn.clicked() && mode != ResponseMode::Voice {
                                                 self.toggle_mode(ResponseMode::Voice);
                                             }
                                             let t_btn = ui
                                                 .add(
                                                     egui::Button::new(
                                                         egui::RichText::new("Text")
-                                                            .color(if !is_voice { TEXT_PRIMARY } else { TEXT_SECONDARY })
-                                                            .size(11.0),
+                                                            .color(if mode == ResponseMode::Text { TEXT_PRIMARY } else { TEXT_SECONDARY })
+                                                            .size(10.5),
                                                     )
-                                                    .fill(if !is_voice { BG_CONTROL_ACTIVE } else { egui::Color32::TRANSPARENT })
+                                                    .fill(if mode == ResponseMode::Text { BG_CONTROL_ACTIVE } else { egui::Color32::TRANSPARENT })
                                                     .stroke(egui::Stroke::NONE)
                                                     .corner_radius(egui::CornerRadius::same(6))
-                                                    .min_size(egui::vec2(40.0, 20.0)),
+                                                    .min_size(egui::vec2(36.0, 20.0)),
                                                 )
                                                 .on_hover_text("Instant Skydive text");
                                             over_control |= t_btn.hovered() || t_btn.is_pointer_button_down_on();
-                                            if t_btn.clicked() && is_voice {
+                                            if t_btn.clicked() && mode != ResponseMode::Text {
                                                 self.toggle_mode(ResponseMode::Text);
                                             }
                                         });
                                 } else {
-                                    // Compact pill mode chip
-                                    let is_voice = self.snap.response_mode == ResponseMode::Voice;
+                                    // Compact pill mode chip cycles Text -> Voice -> Duplex
+                                    let (lbl, fill, fg) = match self.snap.response_mode {
+                                        ResponseMode::Text => ("Text", BG_CONTROL, TEXT_SECONDARY),
+                                        ResponseMode::Voice => ("Voice", ACCENT_SOLAR, egui::Color32::from_rgb(18, 18, 22)),
+                                        ResponseMode::Duplex => ("Duplex", ACCENT_WORK, egui::Color32::from_rgb(18, 18, 22)),
+                                    };
                                     let btn = ui
                                         .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(if is_voice { "Voice" } else { "Text" })
-                                                    .color(if is_voice { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
-                                                    .size(11.0),
-                                            )
-                                            .fill(if is_voice { ACCENT_SOLAR } else { BG_CONTROL })
-                                            .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
-                                            .corner_radius(egui::CornerRadius::same(12))
-                                            .min_size(egui::vec2(44.0, 24.0)),
+                                            egui::Button::new(egui::RichText::new(lbl).color(fg).size(10.5))
+                                                .fill(fill)
+                                                .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                                .corner_radius(egui::CornerRadius::same(12))
+                                                .min_size(egui::vec2(48.0, 24.0)),
                                         )
-                                        .on_hover_text("Toggle Skydive Text / Gemini Voice");
+                                        .on_hover_text("Cycle Text / Voice / Full-Duplex");
                                     over_control |= btn.hovered() || btn.is_pointer_button_down_on();
                                     if btn.clicked() {
-                                        self.toggle_mode(if is_voice { ResponseMode::Text } else { ResponseMode::Voice });
+                                        let next = match self.snap.response_mode {
+                                            ResponseMode::Text => ResponseMode::Voice,
+                                            ResponseMode::Voice => ResponseMode::Duplex,
+                                            ResponseMode::Duplex => ResponseMode::Text,
+                                        };
+                                        self.toggle_mode(next);
                                     }
                                 }
                             });
@@ -885,6 +924,14 @@ impl eframe::App for SolDynamicIslandApp {
                                                     .color(TEXT_PRIMARY)
                                                     .size(13.5),
                                             );
+                                            if !self.snap.proactive_alert.is_empty() {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    egui::RichText::new(&self.snap.proactive_alert)
+                                                        .color(ACCENT_SOLAR)
+                                                        .size(11.0),
+                                                );
+                                            }
                                             if !self.snap.active_tools.is_empty() {
                                                 ui.add_space(6.0);
                                                 ui.horizontal_wrapped(|ui| {
@@ -921,7 +968,10 @@ impl eframe::App for SolDynamicIslandApp {
                                 }
                                 let busy = self.snap.streaming
                                     || matches!(self.snap.state, UiPillState::Speaking | UiPillState::Thinking);
-                                if busy {
+                                let allow_send = !self.input_draft.trim().is_empty()
+                                    || self.snap.response_mode == ResponseMode::Duplex
+                                    || !busy;
+                                if !allow_send {
                                     let stop_btn = ui.add(
                                         egui::Button::new(egui::RichText::new("Stop").color(TEXT_PRIMARY).size(12.0))
                                             .fill(egui::Color32::from_rgb(138, 52, 52))
@@ -953,14 +1003,29 @@ impl eframe::App for SolDynamicIslandApp {
                             ui.add_space(6.0);
 
                             ui.horizontal(|ui| {
-                                let mode_note = if self.snap.response_mode == ResponseMode::Voice {
-                                    format!("Gemini Voice ({})", self.snap.gemini_voice)
+                                let mode_note = match self.snap.response_mode {
+                                    ResponseMode::Voice => format!("Gemini Voice ({})", self.snap.gemini_voice),
+                                    ResponseMode::Duplex => {
+                                        let b = if self.snap.duplex_backend.is_empty() { "live" } else { &self.snap.duplex_backend };
+                                        format!("Full-Duplex ({b})")
+                                    }
+                                    ResponseMode::Text => "Skydive Text".into(),
+                                };
+                                let mut badges = Vec::new();
+                                if self.snap.running_tasks > 0 {
+                                    badges.push(format!("{} bg task", self.snap.running_tasks));
+                                }
+                                if self.snap.meeting_recording {
+                                    badges.push("REC".to_string());
+                                }
+                                let suffix = if badges.is_empty() {
+                                    String::new()
                                 } else {
-                                    "Skydive Text".into()
+                                    format!(" · {}", badges.join(" · "))
                                 };
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{mode_note} · {} MiB · {}°C",
+                                        "{mode_note}{suffix} · {} MiB · {}°C",
                                         self.snap.vram_used_mib, self.snap.gpu_temp_c
                                     ))
                                     .color(TEXT_MUTED)
@@ -1040,13 +1105,13 @@ mod tests {
 
     #[test]
     fn toggle_pins_right_edge_on_right_half_and_left_edge_on_left_half() {
-        let (x_collapsed, anchored) = compute_toggle_x_px(2128, false, false, 1.0, 2560);
+        let (x_collapsed, anchored) = compute_toggle_x_px(2104, false, false, 1.0, 2560);
         assert!(anchored);
-        assert_eq!(x_collapsed, 2368);
+        assert_eq!(x_collapsed, 2360);
 
         let (x_expanded, anchored2) = compute_toggle_x_px(x_collapsed, true, anchored, 1.0, 2560);
         assert!(anchored2);
-        assert_eq!(x_expanded, 2128);
+        assert_eq!(x_expanded, 2104);
 
         let (x_left_collapsed, left_anchored) = compute_toggle_x_px(40, false, false, 1.0, 2560);
         assert!(!left_anchored);
