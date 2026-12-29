@@ -317,10 +317,38 @@ fn process_image_basename(pid: u32) -> Option<String> {
     }
 }
 
+/// Open an HTTP/HTTPS URL directly in Google Chrome (never falls back to Firefox/default browser).
+pub fn open_url_in_chrome(raw_url: &str) -> Result<String> {
+    let url = raw_url.trim();
+    anyhow::ensure!(
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`')),
+        "Ogiltig URL blockerad för Chrome: '{url}'"
+    );
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".to_string(),
+        format!(r"{local_app}\Google\Chrome\Application\chrome.exe"),
+        "chrome.exe".to_string(),
+    ];
+    for bin in &candidates {
+        if (bin == "chrome.exe" || std::path::Path::new(bin).is_file())
+            && std::process::Command::new(bin).arg(url).spawn().is_ok()
+        {
+            return Ok(format!("Öppnade '{url}' i Google Chrome"));
+        }
+    }
+    anyhow::bail!("Kunde inte starta Google Chrome för '{url}'")
+}
+
 /// Launch ANY Windows application safely via direct `Command::new` or Win32 `ShellExecuteW` (ZERO `cmd.exe`!) and wait until focused
 pub fn launch_any_windows_app(app_query: &str) -> Result<String> {
     let clean = app_query.trim();
     anyhow::ensure!(!clean.is_empty(), "Tomt programnamn");
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        return open_url_in_chrome(clean);
+    }
     if clean.chars().any(|c| {
         c.is_control()
             || matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$' | '^' | '"' | '\'' | '%')

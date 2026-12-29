@@ -879,6 +879,14 @@ impl CognitiveRouter {
             let mut eff_lang = lang;
             let reply = match &cmd {
                 InstantCommand::TimeNow => format_instant_time(lang),
+                InstantCommand::OpenUrlInChrome { label, .. } => match lang {
+                    Language::English => format!("Opened {label} in Chrome."),
+                    Language::Swedish => format!("Öppnade {label} i Chrome."),
+                },
+                InstantCommand::MoveSolWindow { .. } => match lang {
+                    Language::English => "Moved.".into(),
+                    Language::Swedish => "Flyttad.".into(),
+                },
                 InstantCommand::StopSpeaking => String::new(),
                 InstantCommand::SwitchLanguage(l) => {
                     eff_lang = *l;

@@ -544,19 +544,20 @@ def main():
                 active_lang = "sv" if req_lang in ("sv", "sv-se", "swedish") else ("en" if req_lang != "auto" else None)
                 t_lid = time.perf_counter()
                 det_lang = active_lang or "en"
-                lang_prob = 0.0
-                p_en = 0.0
-                p_sv = 0.0
-                try:
-                    dl, dp, all_probs = model.detect_language(pcm16)
-                    if dl:
-                        det_lang = dl
-                    lang_prob = round(float(dp or 0.0), 3)
-                    prob_map = dict(all_probs or [])
-                    p_en = float(prob_map.get("en", 0.0))
-                    p_sv = float(prob_map.get("sv", 0.0))
-                except Exception:
-                    pass
+                lang_prob = 1.0 if active_lang else 0.0
+                p_en = 1.0 if active_lang == "en" else 0.0
+                p_sv = 1.0 if active_lang == "sv" else 0.0
+                if active_lang is None or bool(req.get("auto_lid", False)):
+                    try:
+                        dl, dp, all_probs = model.detect_language(pcm16)
+                        if dl:
+                            det_lang = dl
+                        lang_prob = round(float(dp or 0.0), 3)
+                        prob_map = dict(all_probs or [])
+                        p_en = float(prob_map.get("en", 0.0))
+                        p_sv = float(prob_map.get("sv", 0.0))
+                    except Exception:
+                        pass
                 lid_ms = round((time.perf_counter() - t_lid) * 1000.0, 1)
 
                 if active_lang is None:
@@ -565,10 +566,10 @@ def main():
                     other = "sv" if active_lang == "en" else "en"
                     p_act = p_en if active_lang == "en" else p_sv
                     p_oth = p_sv if active_lang == "en" else p_en
-                    decode_lang = other if (det_lang == other and p_oth >= 0.72 and p_oth >= 3.0 * max(p_act, 0.01)) else active_lang
+                    decode_lang = other if (bool(req.get("auto_lid", False)) and det_lang == other and p_oth >= 0.72 and p_oth >= 3.0 * max(p_act, 0.01)) else active_lang
 
                 init_prompt = SOL_PROMPT_SV if decode_lang == "sv" else SOL_PROMPT_EN
-                beam_size = max(1, min(5, int(req.get("beam_size", 2))))
+                beam_size = max(1, min(5, int(req.get("beam_size", 1))))
                 t_wh = time.perf_counter()
                 segments, _info = model.transcribe(
                     pcm16,

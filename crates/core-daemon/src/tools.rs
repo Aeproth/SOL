@@ -196,6 +196,60 @@ impl SolAgentRuntime {
         client.request(payload)
     }
 
+    pub fn request_sol_window_move(&self, target: &str) -> String {
+        let mons = os_navigator::enumerate_monitors();
+        let primary = mons.iter().find(|m| m.is_primary).or_else(|| mons.first());
+        let secondary = mons.iter().find(|m| !m.is_primary);
+        let (pw, ph, px, py) = primary
+            .map(|m| (m.width, m.height, m.x, m.y))
+            .unwrap_or((1920, 1080, 0, 0));
+
+        let (x, y, desc) = match target {
+            "second_screen" => {
+                if let Some(m2) = secondary {
+                    (m2.x + 24, m2.y + 24, "andra skärmen")
+                } else {
+                    (px + 24, py + 24, "övre vänstra hörnet (ingen sekundär skärm hittades)")
+                }
+            }
+            "top_left" => (px + 24, py + 24, "övre vänstra hörnet"),
+            "bottom_right" => (px + (pw - 432).max(16), py + (ph - 290).max(16), "nedre högra hörnet"),
+            "bottom_left" => (px + 24, py + (ph - 290).max(16), "nedre vänstra hörnet"),
+            "top_right" => (px + (pw - 432).max(16), py + 24, "övre högra hörnet"),
+            _ => {
+                if let Some(m2) = secondary {
+                    (m2.x + 24, m2.y + 24, "andra skärmen")
+                } else {
+                    let cur_x = self
+                        .pwa_state
+                        .ui_state
+                        .read()
+                        .get("target_pos")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or((px + pw - 432) as i64) as i32;
+                    if cur_x > px + pw / 2 {
+                        (px + 24, py + 24, "övre vänstra hörnet")
+                    } else {
+                        (px + (pw - 432).max(16), py + 24, "övre högra hörnet")
+                    }
+                }
+            }
+        };
+
+        let mut guard = self.pwa_state.ui_state.write();
+        if !guard.is_object() {
+            *guard = serde_json::json!({});
+        }
+        if let Some(obj) = guard.as_object_mut() {
+            let next_seq = obj.get("move_seq").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+            obj.insert("move_seq".into(), serde_json::json!(next_seq));
+            obj.insert("target_pos".into(), serde_json::json!([x, y]));
+        }
+        format!("Flyttade Sol-fönstret till {desc} ({x}, {y})")
+    }
+
     pub fn set_ui_status(&self, state: &str, status_line: &str, last_reply: &str) {
         let mode = self.router.active_response_mode().as_str();
         let lang = self.router.active_language().iso_code();
@@ -433,15 +487,13 @@ impl SolAgentRuntime {
         let mut cap_note = String::new();
         if has_pw_field {
             cap_note = " | [PRIVACY] Lösenordsfält upptäckt — skärmdump blockerad (endast UIA-text).".into();
-        } else if include_vision_vlm && (fell_back || uia_ctrl_count < 4) {
-            if let Ok((jpeg, w, h, cap_ms)) = capture_primary_screen_jpeg(640) {
-                cap_note = format!(
-                    " | Skärmbild ({w}x{h} JPEG, {cap_ms:.0} ms -> sol:latest Vision CLIP / 0 extra VRAM)"
-                );
+        } else if include_vision_vlm {
+            if let Ok((jpeg, w, h, cap_ms)) = capture_primary_screen_jpeg(768) {
+                cap_note = format!(" | Skärmbild ({w}x{h} JPEG, {cap_ms:.0} ms)");
                 jpeg_b64 = Some(B64.encode(&jpeg));
             }
-        } else if include_vision_vlm {
-            cap_note = " | UIA-text tillräcklig (0 bildtokens)".into();
+        } else if fell_back || uia_ctrl_count < 4 {
+            cap_note = " | (endast UIA-text)".into();
         }
 
         let state_id = self.next_ui_state_id.fetch_add(1, Ordering::AcqRel);
@@ -624,6 +676,14 @@ impl SolAgentRuntime {
         let port = self.cfg.read().integrations.chrome_cdp_port;
         let nav_url_owned = Self::validate_http_url(url)?;
         let nav_url = nav_url_owned.as_str();
+
+        // Fast-path: pure URL navigation (e.g. "open YouTube") launches directly in Google Chrome (~50 ms, never Firefox!)
+        if text_to_fill.is_none() && target_selector_or_channel.is_none() && !send_immediately {
+            let nav_owned = nav_url.to_string();
+            return tokio::task::spawn_blocking(move || os_navigator::open_url_in_chrome(&nav_owned))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("open_url_in_chrome join error: {e}")));
+        }
 
         let browser_info = self.ensure_chrome_cdp_ready(port, nav_url).await?;
         let nav_res = match self.run_agent_browser(port, &["open", nav_url], 15).await {
@@ -984,12 +1044,13 @@ impl SolAgentRuntime {
                 "type": "function",
                 "function": {
                     "name": "window_control",
-                    "description": "Focus, close, move to TV, or list currently open Windows windows.",
+                    "description": "Focus, close, move to TV, list open Windows windows, or move Sol's own overlay window out of the way (action='move_sol', target='second_screen'|'top_left'|'top_right'|'bottom_right'|'away').",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["focus", "close", "move_to_tv", "list"] },
-                            "title": { "type": "string" }
+                            "action": { "type": "string", "enum": ["focus", "close", "move_to_tv", "move_sol", "list"] },
+                            "title": { "type": "string" },
+                            "target": { "type": "string", "enum": ["second_screen", "top_left", "top_right", "bottom_right", "bottom_left", "away"] }
                         },
                         "required": ["action"]
                     }
@@ -1242,7 +1303,7 @@ impl SolAgentRuntime {
             add("web_reach");
             add("browser_agent");
         }
-        if ["öppna", "stäng", "byt till", "fokusera", "skriv ", "klicka", "tryck ", "kalkylator", "notepad", "anteckningar", "spotify", "paint", "explorer", "fönster", "open ", "close ", "type ", "click "]
+        if ["öppna", "stäng", "byt till", "fokusera", "skriv ", "klicka", "tryck ", "kalkylator", "notepad", "anteckningar", "spotify", "paint", "explorer", "fönster", "flytta", "andra skärmen", "ivägen", "i vägen", "fliken", "open ", "close ", "type ", "click ", "move ", "second screen", "in my game", "out of the way"]
             .iter()
             .any(|k| low.contains(k))
         {
@@ -1617,6 +1678,10 @@ impl SolAgentRuntime {
                     "focus" => focus_window_by_title(title),
                     "close" => close_window_by_title(title),
                     "move_to_tv" => self.ladder.lock().move_app_to_secondary_or_tv(title),
+                    "move_sol" => {
+                        let tgt = args["target"].as_str().unwrap_or("away");
+                        Ok(self.request_sol_window_move(tgt))
+                    }
                     _ => {
                         let list: Vec<String> = enumerate_visible_windows()
                             .into_iter()
@@ -2111,6 +2176,126 @@ impl SolAgentRuntime {
                         active_language: lang.iso_code().to_string(),
                     });
                 }
+                InstantCommand::OpenUrlInChrome { label, url } => {
+                    let u = url.clone();
+                    let t0 = Instant::now();
+                    let res = tokio::task::spawn_blocking(move || os_navigator::open_url_in_chrome(&u))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("open_url_in_chrome join error: {e}")));
+                    let failed = res.is_err();
+                    let result_str = res.unwrap_or_else(|e| format!("Verktygsfel: {e}"));
+                    tools_executed.push(ToolExecutionRecord {
+                        tool: "browser_agent".into(),
+                        args: serde_json::json!({ "url": url }),
+                        result: result_str,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                    if silent_simple && !failed {
+                        let earcon = self.play_earcon_if("done", play_audio);
+                        self.set_ui_status("idle", "Sol — Lyssnar lokalt", &format!("Opened {label} in Chrome."));
+                        return Ok(LiveTurnOutcome {
+                            heard: user_text.to_string(),
+                            reply_spoken: String::new(),
+                            earcon_played: earcon,
+                            silent_action: true,
+                            tools_executed,
+                            screen_context_used: false,
+                            voice_state: self.bridge.current_voice_state(),
+                            llm_first_token_ms: 0.1,
+                            llm_total_ms: 0.1,
+                            tts_first_audio_ms: 0.0,
+                            total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                            sentences_spoken: 0,
+                            tool_schemas_sent: 0,
+                            prompt_chars: 0,
+                            model_used: "rust-fast-path-l0".into(),
+                            active_language: lang.iso_code().to_string(),
+                        });
+                    }
+                    let raw_msg = match (failed, lang) {
+                        (true, Language::English) => format!("Couldn't open {label} in Chrome."),
+                        (true, Language::Swedish) => format!("Kunde inte öppna {label} i Chrome."),
+                        (false, Language::English) => format!("Opened {label} in Chrome."),
+                        (false, Language::Swedish) => format!("Öppnade {label} i Chrome."),
+                    };
+                    let msg = sanitize_for_speech(&raw_msg, lang);
+                    let tts_ms = self.speak_sentence_over_iceoryx2(&msg, lang, play_audio).await?;
+                    self.set_ui_status("idle", "Sol — Lyssnar lokalt", &msg);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: None,
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: tts_ms,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 1,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
+                InstantCommand::MoveSolWindow { target } => {
+                    let t0 = Instant::now();
+                    let moved_desc = self.request_sol_window_move(&target);
+                    tools_executed.push(ToolExecutionRecord {
+                        tool: "window_control".into(),
+                        args: serde_json::json!({ "action": "move_sol", "target": target }),
+                        result: moved_desc.clone(),
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                    if silent_simple {
+                        let earcon = self.play_earcon_if("done", play_audio);
+                        self.set_ui_status("idle", "Sol — Lyssnar lokalt", &moved_desc);
+                        return Ok(LiveTurnOutcome {
+                            heard: user_text.to_string(),
+                            reply_spoken: String::new(),
+                            earcon_played: earcon,
+                            silent_action: true,
+                            tools_executed,
+                            screen_context_used: false,
+                            voice_state: self.bridge.current_voice_state(),
+                            llm_first_token_ms: 0.1,
+                            llm_total_ms: 0.1,
+                            tts_first_audio_ms: 0.0,
+                            total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                            sentences_spoken: 0,
+                            tool_schemas_sent: 0,
+                            prompt_chars: 0,
+                            model_used: "rust-fast-path-l0".into(),
+                            active_language: lang.iso_code().to_string(),
+                        });
+                    }
+                    let msg = match lang {
+                        Language::English => "Moved.".to_string(),
+                        Language::Swedish => "Flyttad.".to_string(),
+                    };
+                    let tts_ms = self.speak_sentence_over_iceoryx2(&msg, lang, play_audio).await?;
+                    self.set_ui_status("idle", "Sol — Lyssnar lokalt", &msg);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: None,
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: tts_ms,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 1,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
                 InstantCommand::LaunchApp { app_name, .. } => {
                     let rec = self
                         .execute_tool("launch_app", &serde_json::json!({ "app": app_name }))
@@ -2541,10 +2726,15 @@ impl SolAgentRuntime {
                     || low_q.contains("ser du")
                     || low_q.contains("utseende")
                     || low_q.contains("förklara")
+                    || low_q.contains("skärmen")
+                    || low_q.contains("spelar")
                     || low_q.contains("image")
                     || low_q.contains("color")
                     || low_q.contains("icon")
                     || low_q.contains("do you see")
+                    || low_q.contains("see my screen")
+                    || low_q.contains("on my screen")
+                    || low_q.contains("playing")
                     || low_q.contains("look like")
                     || low_q.contains("explain");
                 let (txt, img) = self.inspect_screen_live(want_vis).await?;
@@ -2961,8 +3151,14 @@ impl SolAgentRuntime {
                                         continue;
                                     }
                                     let rec = self.execute_tool(fname, fargs).await;
+                                    let mut extra_vision_b64: Option<String> = None;
                                     if fname == "inspect_screen" {
                                         screen_context_used = true;
+                                        if fargs["include_vision"].as_bool().unwrap_or(true)
+                                            && let Ok((_, Some(b64))) = self.inspect_screen_live(true).await
+                                        {
+                                            extra_vision_b64 = Some(b64);
+                                        }
                                     }
                                     let model_content = if Self::is_external_untrusted_tool(fname) {
                                         tainted_by_external_data = true;
@@ -2976,6 +3172,11 @@ impl SolAgentRuntime {
                                     };
                                     let safe_content = redact_secrets_for_cloud(&model_content);
                                     response_parts.push(build_fn_resp(fname, fid, &safe_content));
+                                    if let Some(b64) = extra_vision_b64 {
+                                        response_parts.push(serde_json::json!({
+                                            "inlineData": { "mimeType": "image/jpeg", "data": b64 }
+                                        }));
+                                    }
                                     tools_executed.push(rec);
                                 }
                             }

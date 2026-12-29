@@ -63,6 +63,8 @@ struct LiveUiSnapshot {
     vram_used_mib: u64,
     gpu_temp_c: u32,
     daemon_online: bool,
+    move_seq: u64,
+    target_pos: Option<[i32; 2]>,
 }
 
 impl Default for LiveUiSnapshot {
@@ -81,6 +83,8 @@ impl Default for LiveUiSnapshot {
             vram_used_mib: 0,
             gpu_temp_c: 0,
             daemon_online: false,
+            move_seq: 0,
+            target_pos: None,
         }
     }
 }
@@ -171,6 +175,7 @@ pub struct SolDynamicIslandApp {
     positioned_once: bool,
     last_sent_size: [f32; 2],
     right_anchored: bool,
+    last_move_seq: u64,
     drag: WinDragTracker,
 }
 
@@ -255,6 +260,14 @@ impl SolDynamicIslandApp {
                             if let Some(tc) = v["gpu_temp_c"].as_u64() {
                                 g.gpu_temp_c = tc as u32;
                             }
+                            if let Some(ms) = v["move_seq"].as_u64()
+                                && let Some(tp) = v["target_pos"].as_array()
+                                && tp.len() == 2
+                                && let (Some(tx), Some(ty)) = (tp[0].as_i64(), tp[1].as_i64())
+                            {
+                                g.move_seq = ms;
+                                g.target_pos = Some([tx as i32, ty as i32]);
+                            }
                             is_active = g.streaming || !matches!(g.state, UiPillState::Idle);
                         }
                     }
@@ -286,6 +299,7 @@ impl SolDynamicIslandApp {
             positioned_once: false,
             last_sent_size: [EXPANDED_W, EXPANDED_H_COMPACT],
             right_anchored: false,
+            last_move_seq: 0,
             drag: WinDragTracker::default(),
         }
     }
@@ -610,6 +624,17 @@ impl eframe::App for SolDynamicIslandApp {
                 move_window_px(hwnd, self.pos_px[0], self.pos_px[1]);
                 self.positioned_once = true;
             }
+        }
+        if self.snap.move_seq > self.last_move_seq
+            && let Some(tp) = self.snap.target_pos
+        {
+            self.last_move_seq = self.snap.move_seq;
+            self.pos_px = tp;
+            let hwnd = self.ensure_hwnd();
+            if hwnd != 0 {
+                move_window_px(hwnd, tp[0], tp[1]);
+            }
+            self.save_layout_now();
         }
 
         // Step active 1:1 Win32 hardware drag

@@ -10,6 +10,8 @@ pub enum InstantCommand {
     VlcToTv { move_window: bool, route_audio: bool },
     MediaControl { action: String },
     LaunchApp { app_name: String, exe: String },
+    OpenUrlInChrome { label: String, url: String },
+    MoveSolWindow { target: String },
     TuneVoice {
         num_steps: Option<u8>,
         speed: Option<f32>,
@@ -439,6 +441,39 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         }
     }
 
+    // Instant Sol Overlay Move (<1 ms, 0 LLM tokens) when user asks Sol to get out of the way / move screens
+    if !is_question
+        && word_count <= 14
+        && (low.contains("flytta ") || low.contains("move "))
+        && (low.contains("fliken")
+            || low.contains("bubblan")
+            || low.contains("fönstret")
+            || low.contains("sol")
+            || low.contains("ivägen")
+            || low.contains("i vägen")
+            || low.contains("in the way")
+            || low.contains("in my game")
+            || low.contains("out of the way")
+            || low.contains("andra skärmen")
+            || low.contains("second screen")
+            || low.contains("other screen"))
+    {
+        let target = if low.contains("andra skärmen") || low.contains("second screen") || low.contains("other screen") {
+            "second_screen"
+        } else if low.contains("vänster") || low.contains("left") {
+            "top_left"
+        } else if low.contains("höger") || low.contains("right") {
+            "top_right"
+        } else if low.contains("nere") || low.contains("ner") || low.contains("bottom") {
+            "bottom_right"
+        } else {
+            "away"
+        };
+        return Some(InstantCommand::MoveSolWindow {
+            target: target.to_string(),
+        });
+    }
+
     // Instant App Launchers (<1 ms, 0 LLM tokens) — ONLY crisp short imperatives, NEVER hijacks questions/discussions!
     let is_multi_step = low.contains(" och ")
         || low.contains(" and ")
@@ -454,6 +489,20 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         || low.contains("type")
         || low.contains("search");
     if !is_question && word_count <= 7 && (low.contains("öppna ") || low.contains("starta ") || low.contains("open ")) && !is_multi_step {
+        let sites: &[(&[&str], &str, &str)] = &[
+            (&["youtube"], "YouTube", "https://www.youtube.com"),
+            (&["google"], "Google", "https://www.google.com"),
+            (&["twitch"], "Twitch", "https://www.twitch.tv"),
+            (&["github"], "GitHub", "https://github.com"),
+        ];
+        for &(keys, label, url) in sites {
+            if keys.iter().any(|k| low.contains(k)) {
+                return Some(InstantCommand::OpenUrlInChrome {
+                    label: label.into(),
+                    url: url.into(),
+                });
+            }
+        }
         let apps: &[(&[&str], &str, &str)] = &[
             (&["notepad", "anteckningar"], "Notepad", "notepad.exe"),
             (&["kalkylator", "miniräknare", "calculator"], "Kalkylatorn", "calc.exe"),
