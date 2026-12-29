@@ -1,4 +1,7 @@
-use crate::apply_stealth_to_all_own_windows;
+use crate::{
+    apply_stealth_to_all_own_windows, find_own_window_by_title, get_cursor_and_lbutton,
+    get_window_top_left_px, is_valid_window, move_window_px, primary_screen_width_px,
+};
 use anyhow::Result;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -31,8 +34,20 @@ const BUBBLE_H_MIXER: f32 = 388.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SavedUiLayout {
-    icon_pos: Option<[f32; 2]>,
-    bubble_pos: Option<[f32; 2]>,
+    icon_px: Option<[i32; 2]>,
+    bubble_px: Option<[i32; 2]>,
+}
+
+/// Hardware-locked 1:1 Win32 window drag tracker (works anywhere on Pill or Bubble without fighting egui!).
+#[derive(Debug, Clone, Copy, Default)]
+struct WinDragTracker {
+    active: bool,
+    is_bubble: bool,
+    hwnd: isize,
+    start_cursor: [i32; 2],
+    start_win: [i32; 2],
+    moved: bool,
+    toggle_bubble_on_click: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +63,6 @@ struct LiveUiSnapshot {
     gemini_voice: String,
     annotation: Option<ScreenAnnotation>,
     vram_used_mib: u64,
-    vram_total_mib: u64,
     gpu_temp_c: u32,
     daemon_online: bool,
 }
@@ -67,7 +81,6 @@ impl Default for LiveUiSnapshot {
             gemini_voice: "Sulafat".into(),
             annotation: None,
             vram_used_mib: 0,
-            vram_total_mib: 8192,
             gpu_temp_c: 0,
             daemon_online: false,
         }
@@ -110,10 +123,18 @@ fn post_daemon_json(workspace_root: &Path, path: &str, payload: serde_json::Valu
     });
 }
 
+fn default_corner_positions() -> ([i32; 2], [i32; 2]) {
+    let sw = primary_screen_width_px();
+    let icon_x = (sw - 204).max(24);
+    let icon_y = 24;
+    let bubble_x = (sw - 444).max(16);
+    let bubble_y = 84;
+    ([icon_x, icon_y], [bubble_x, bubble_y])
+}
+
 /// Skydive-Inspired Movable SOL Companion:
-/// - Root Viewport: Refined movable Sol floating trigger pill (drag anywhere, click icon to toggle bubble)
-/// - Independent Secondary Viewport: Movable Skydive streaming text bubble with live `[ Text | Voice ]` toggle,
-///   `EN / SV` language pill, hybrid text input bar, and screen callout hints!
+/// - Both the Sol Icon Pill AND the Skydive Text Bubble can be clicked-and-dragged from ANY empty/card/header area
+///   using direct 1:1 Win32 `GetCursorPos` + `SetWindowPos` tracking (zero snapping back, zero modal freeze!).
 pub struct SolDynamicIslandApp {
     workspace_root: PathBuf,
     layout_path: PathBuf,
@@ -130,10 +151,14 @@ pub struct SolDynamicIslandApp {
     stealth_windows_applied: usize,
     last_frame: Instant,
     phase: f32,
-    icon_pos: Option<egui::Pos2>,
-    bubble_pos: Option<egui::Pos2>,
-    re_dock_requested: bool,
-    last_layout_save: Instant,
+    icon_hwnd: isize,
+    bubble_hwnd: isize,
+    icon_px: [i32; 2],
+    bubble_px: [i32; 2],
+    icon_positioned_once: bool,
+    bubble_positioned_once: bool,
+    last_sent_bubble_h: f32,
+    drag: WinDragTracker,
 }
 
 impl SolDynamicIslandApp {
@@ -148,6 +173,7 @@ impl SolDynamicIslandApp {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let (def_icon, def_bubble) = default_corner_positions();
 
         let live_sync = Arc::new(Mutex::new(LiveUiSnapshot::default()));
         let sync_bg = live_sync.clone();
@@ -213,20 +239,15 @@ impl SolDynamicIslandApp {
                             if let Some(u) = v["vram_used_mib"].as_u64() {
                                 g.vram_used_mib = u;
                             }
-                            if let Some(t) = v["vram_total_mib"].as_u64() {
-                                g.vram_total_mib = t;
-                            }
                             if let Some(tc) = v["gpu_temp_c"].as_u64() {
                                 g.gpu_temp_c = tc as u32;
                             }
-                            is_active = g.streaming
-                                || !matches!(g.state, UiPillState::Idle);
+                            is_active = g.streaming || !matches!(g.state, UiPillState::Idle);
                         }
                     }
                 } else if let Ok(mut g) = sync_bg.lock() {
                     g.daemon_online = false;
                 }
-                // 55 ms fast polling during streaming/speech so Skydive text flows smoothly word-by-word!
                 std::thread::sleep(Duration::from_millis(if is_active { 55 } else { 180 }));
             }
         });
@@ -247,10 +268,14 @@ impl SolDynamicIslandApp {
             stealth_windows_applied: 0,
             last_frame: Instant::now(),
             phase: 0.0,
-            icon_pos: saved.icon_pos.map(|[x, y]| egui::pos2(x, y)),
-            bubble_pos: saved.bubble_pos.map(|[x, y]| egui::pos2(x, y)),
-            re_dock_requested: false,
-            last_layout_save: Instant::now(),
+            icon_hwnd: 0,
+            bubble_hwnd: 0,
+            icon_px: saved.icon_px.unwrap_or(def_icon),
+            bubble_px: saved.bubble_px.unwrap_or(def_bubble),
+            icon_positioned_once: false,
+            bubble_positioned_once: false,
+            last_sent_bubble_h: 0.0,
+            drag: WinDragTracker::default(),
         }
     }
 
@@ -261,42 +286,26 @@ impl SolDynamicIslandApp {
             .trim_start_matches("Sol - ")
             .trim();
         match stripped {
-            "Lyssnar lokalt" | "Redo" | "Ready" => "Ready".into(),
+            "Lyssnar lokalt" | "Redo" | "Ready" | "" => "Ready".into(),
             "Tänker..." | "Thinking..." => "Thinking".into(),
             "Streaming" => "Streaming".into(),
             "Pratar..." | "Speaking" => "Speaking".into(),
-            "Lyssnar..." | "Listening" => "Listening".into(),
-            "Väntar på fortsättning..." => "Listening".into(),
-            "" => "Ready".into(),
+            "Lyssnar..." | "Listening" | "Väntar på fortsättning..." => "Listening".into(),
             other => other.trim_end_matches("...").to_string(),
         }
     }
 
     pub fn launch(persona_path: PathBuf, persona: PersonaConfig) -> Result<()> {
-        let workspace_root = persona_path
-            .parent()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(sol_types::workspace_root);
-        let saved: SavedUiLayout = std::fs::read_to_string(workspace_root.join("data").join("ui_layout.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        let mut vp = egui::ViewportBuilder::default()
+        let (def_icon, _) = default_corner_positions();
+        let vp = egui::ViewportBuilder::default()
             .with_title("Sol")
             .with_inner_size([ICON_PILL_W, ICON_PILL_H])
             .with_min_inner_size([ICON_PILL_W, ICON_PILL_H])
+            .with_position([def_icon[0] as f32, def_icon[1] as f32])
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
             .with_always_on_top();
-        if let Some([x, y]) = saved.icon_pos {
-            vp = vp.with_position([x, y]);
-        } else {
-            // Default neat Skydive top-center-ish anchor (user can drag anywhere immediately!)
-            vp = vp.with_position([760.0, 24.0]);
-        }
 
         let options = eframe::NativeOptions {
             viewport: vp,
@@ -331,14 +340,10 @@ impl SolDynamicIslandApp {
         ctx.set_visuals(visuals);
     }
 
-    fn save_layout_throttled(&mut self) {
-        if self.last_layout_save.elapsed() < Duration::from_millis(600) {
-            return;
-        }
-        self.last_layout_save = Instant::now();
+    fn save_layout_now(&self) {
         let data = SavedUiLayout {
-            icon_pos: self.icon_pos.map(|p| [p.x, p.y]),
-            bubble_pos: self.bubble_pos.map(|p| [p.x, p.y]),
+            icon_px: Some(self.icon_px),
+            bubble_px: Some(self.bubble_px),
         };
         if let Some(parent) = self.layout_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -346,6 +351,95 @@ impl SolDynamicIslandApp {
         if let Ok(json) = serde_json::to_string_pretty(&data) {
             let _ = std::fs::write(&self.layout_path, json);
         }
+    }
+
+    fn begin_win_drag(&mut self, is_bubble: bool, toggle_bubble_on_click: bool) {
+        let hwnd = if is_bubble {
+            if !is_valid_window(self.bubble_hwnd) {
+                self.bubble_hwnd = find_own_window_by_title("Sol Bubble");
+            }
+            self.bubble_hwnd
+        } else {
+            if !is_valid_window(self.icon_hwnd) {
+                self.icon_hwnd = find_own_window_by_title("Sol");
+            }
+            self.icon_hwnd
+        };
+        if hwnd == 0 {
+            return;
+        }
+        if let (Some((cur, _)), Some(win_xy)) = (get_cursor_and_lbutton(), get_window_top_left_px(hwnd)) {
+            self.drag = WinDragTracker {
+                active: true,
+                is_bubble,
+                hwnd,
+                start_cursor: cur,
+                start_win: win_xy,
+                moved: false,
+                toggle_bubble_on_click,
+            };
+        }
+    }
+
+    /// Runs every frame: tracks hardware cursor in physical screen pixels and moves the dragged HWND 1:1 via `SetWindowPos`!
+    fn step_win_drag(&mut self) -> bool {
+        if !self.drag.active {
+            return false;
+        }
+        let Some((cur, lbutton_down)) = get_cursor_and_lbutton() else {
+            self.drag.active = false;
+            return false;
+        };
+        let dx = cur[0] - self.drag.start_cursor[0];
+        let dy = cur[1] - self.drag.start_cursor[1];
+        if !self.drag.moved && (dx.abs() >= 3 || dy.abs() >= 3) {
+            self.drag.moved = true;
+        }
+        if self.drag.moved {
+            let nx = self.drag.start_win[0] + dx;
+            let ny = self.drag.start_win[1] + dy;
+            move_window_px(self.drag.hwnd, nx, ny);
+            if self.drag.is_bubble {
+                self.bubble_px = [nx, ny];
+            } else {
+                self.icon_px = [nx, ny];
+            }
+        }
+        if !lbutton_down {
+            let finished = self.drag;
+            self.drag.active = false;
+            if finished.moved {
+                self.save_layout_now();
+            } else if finished.toggle_bubble_on_click {
+                self.bubble_open = !self.bubble_open;
+                self.bubble_user_closed = !self.bubble_open;
+                if self.bubble_open {
+                    self.bubble_positioned_once = false;
+                    self.last_sent_bubble_h = 0.0;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn snap_bubble_under_icon(&mut self) {
+        if is_valid_window(self.icon_hwnd)
+            && let Some(ixy) = get_window_top_left_px(self.icon_hwnd)
+        {
+            self.icon_px = ixy;
+        }
+        let sw = primary_screen_width_px();
+        let bx = (self.icon_px[0] - 122).clamp(12, (sw - 420).max(12));
+        let by = (self.icon_px[1] + 58).max(12);
+        self.bubble_px = [bx, by];
+        if !is_valid_window(self.bubble_hwnd) {
+            self.bubble_hwnd = find_own_window_by_title("Sol Bubble");
+        }
+        if self.bubble_hwnd != 0 {
+            move_window_px(self.bubble_hwnd, bx, by);
+        }
+        self.save_layout_now();
     }
 
     fn active_annotation(&self) -> Option<&ScreenAnnotation> {
@@ -371,15 +465,13 @@ impl SolDynamicIslandApp {
         }
     }
 
-    /// Bespoke Precision Geometric SOL Mark (replaces ugly pulsing orb with crisp Scandinavian solar glyph + 4-bar waveform).
+    /// Bespoke Precision Geometric SOL Mark (crisp Scandinavian solar glyph + 4-bar waveform).
     fn paint_sol_emblem(painter: &egui::Painter, center: egui::Pos2, radius: f32, state: UiPillState, accent: egui::Color32, phase: f32) {
-        // Tactile matte coin base with crisp 1px rim (zero neon glow!)
         painter.circle_filled(center, radius, egui::Color32::from_rgb(24, 26, 32));
         painter.circle_stroke(center, radius, egui::Stroke::new(1.0, BORDER_HAIRLINE));
 
         match state {
             UiPillState::Listening | UiPillState::Speaking => {
-                // Skydive crisp 4-bar audio micro-waveform
                 let bar_w = 2.4;
                 let gap = 4.2;
                 let total_w = 3.0 * gap;
@@ -394,7 +486,6 @@ impl SolDynamicIslandApp {
                 }
             }
             UiPillState::Thinking | UiPillState::Working => {
-                // Smooth minimal orbiting arc segment on solar ring
                 let r = radius * 0.48;
                 painter.circle_stroke(center, r, egui::Stroke::new(1.4, BORDER_HAIRLINE));
                 let segments = 14usize;
@@ -410,7 +501,6 @@ impl SolDynamicIslandApp {
                 painter.circle_filled(center, 2.2, accent);
             }
             _ => {
-                // Crisp geometric Sol emblem: solid inner sun dot + concentric ring + 8 calibrated solar ticks
                 let ring_r = radius * 0.40;
                 painter.circle_stroke(center, ring_r, egui::Stroke::new(1.4, accent.gamma_multiply(0.92)));
                 painter.circle_filled(center, radius * 0.16, accent);
@@ -426,7 +516,6 @@ impl SolDynamicIslandApp {
         }
     }
 
-    /// Draws subtle 6-dot drag grip indicating movable surface.
     fn paint_drag_grip(painter: &egui::Painter, rect: egui::Rect) {
         let cx = rect.center().x;
         let cy = rect.center().y;
@@ -434,8 +523,8 @@ impl SolDynamicIslandApp {
             for col in [-0.5_f32, 0.5] {
                 painter.circle_filled(
                     egui::pos2(cx + col * 4.0, cy + row * 4.0),
-                    1.0,
-                    TEXT_MUTED.gamma_multiply(0.85),
+                    1.1,
+                    TEXT_SECONDARY.gamma_multiply(0.75),
                 );
             }
         }
@@ -506,49 +595,41 @@ impl SolDynamicIslandApp {
             BUBBLE_H_COMPACT
         };
 
-        // Compute clean default position anchored right below the Sol Icon pill (or use user's independently dragged spot!)
-        let anchor_pos = if let Some(pos) = self.bubble_pos.filter(|_| !self.re_dock_requested) {
-            pos
-        } else {
-            let base = self.icon_pos.unwrap_or(egui::pos2(760.0, 24.0));
-            let docked = egui::pos2((base.x - (BUBBLE_W - ICON_PILL_W) * 0.5).max(16.0), base.y + ICON_PILL_H + 10.0);
-            self.bubble_pos = Some(docked);
-            docked
-        };
-
-        let mut vp = egui::ViewportBuilder::default()
+        // IMPORTANT: NEVER pass `.with_position(...)` every frame — that fights user dragging!
+        let vp = egui::ViewportBuilder::default()
             .with_title("Sol Bubble")
             .with_inner_size([BUBBLE_W, desired_h])
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
-            .with_always_on_top()
-            .with_position(anchor_pos);
-
-        if self.re_dock_requested {
-            vp = vp.with_position(anchor_pos);
-        }
+            .with_always_on_top();
 
         let bubble_id = egui::ViewportId::from_hash_of("sol_skydive_bubble");
-        let re_dock = self.re_dock_requested;
-        self.re_dock_requested = false;
-
         ctx.show_viewport_immediate(bubble_id, vp, |bctx, _class| {
             Self::configure_visuals(bctx);
-            if re_dock {
-                bctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(anchor_pos));
+            if self.drag.active && self.step_win_drag() {
+                bctx.request_repaint();
             }
-            bctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(BUBBLE_W, desired_h)));
 
-            if let Some(outer) = bctx.input(|i| i.viewport().outer_rect) {
-                let p = outer.min;
-                if self.bubble_pos.is_none_or(|prev| prev.distance(p) > 2.0) {
-                    self.bubble_pos = Some(p);
-                    self.save_layout_throttled();
+            // Position bubble ONCE on open at saved physical pixel coordinates (never fighting live mouse drags!)
+            if !self.bubble_positioned_once {
+                if !is_valid_window(self.bubble_hwnd) {
+                    self.bubble_hwnd = find_own_window_by_title("Sol Bubble");
                 }
+                if self.bubble_hwnd != 0 {
+                    move_window_px(self.bubble_hwnd, self.bubble_px[0], self.bubble_px[1]);
+                    self.bubble_positioned_once = true;
+                }
+            }
+            if (self.last_sent_bubble_h - desired_h).abs() > 0.5 {
+                bctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(BUBBLE_W, desired_h)));
+                self.last_sent_bubble_h = desired_h;
             }
 
             let accent = self.accent_color();
+            let mut over_interactive_control = false;
+            let mut dock_clicked = false;
+
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
                 .show(bctx, |ui| {
@@ -560,130 +641,115 @@ impl SolDynamicIslandApp {
                         .show(ui, |ui| {
                             ui.set_min_size(egui::vec2(BUBBLE_W - 28.0, desired_h - 24.0));
 
-                            // 1. HEADER ROW (Independent Drag Handle + Live Status + [Text | Voice] Segmented Control + Lang + Dock/Close)
-                            let header_resp = ui
-                                .horizontal(|ui| {
-                                    let (grip_rect, grip_resp) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::drag());
-                                    Self::paint_drag_grip(ui.painter(), grip_rect);
-                                    if grip_resp.drag_started() {
-                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                    }
+                            // 1. HEADER ROW
+                            ui.horizontal(|ui| {
+                                let (grip_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), egui::Sense::hover());
+                                Self::paint_drag_grip(ui.painter(), grip_rect);
 
-                                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 22.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dot_rect.center(), 3.2, accent);
+                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 22.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_rect.center(), 3.2, accent);
 
-                                    let status_txt = if self.snap.daemon_online {
-                                        self.snap.status_line.as_str()
-                                    } else {
-                                        "Offline"
-                                    };
-                                    let drag_lbl = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("Sol · {status_txt}"))
-                                                .color(TEXT_PRIMARY)
-                                                .size(12.5)
-                                                .strong(),
+                                let status_txt = if self.snap.daemon_online {
+                                    self.snap.status_line.as_str()
+                                } else {
+                                    "Offline"
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("Sol · {status_txt}"))
+                                        .color(TEXT_PRIMARY)
+                                        .size(12.5)
+                                        .strong(),
+                                );
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let close_btn = ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("×").color(TEXT_SECONDARY).size(14.0))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::NONE)
+                                                .min_size(egui::vec2(22.0, 22.0)),
                                         )
-                                        .sense(egui::Sense::drag()),
-                                    );
-                                    if drag_lbl.drag_started() {
-                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                        .on_hover_text("Hide bubble (click Sol icon to reopen)");
+                                    over_interactive_control |= close_btn.hovered() || close_btn.is_pointer_button_down_on();
+                                    if close_btn.clicked() {
+                                        self.bubble_open = false;
+                                        self.bubble_user_closed = true;
+                                        self.bubble_hwnd = 0;
                                     }
 
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        // Close bubble button
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new("×").color(TEXT_SECONDARY).size(14.0))
-                                                    .fill(egui::Color32::TRANSPARENT)
-                                                    .stroke(egui::Stroke::NONE)
-                                                    .min_size(egui::vec2(22.0, 22.0)),
-                                            )
-                                            .on_hover_text("Hide bubble")
-                                            .clicked()
-                                        {
-                                            self.bubble_open = false;
-                                            self.bubble_user_closed = true;
-                                        }
+                                    let dock_btn = ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Dock").color(TEXT_MUTED).size(11.0))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::NONE)
+                                                .min_size(egui::vec2(34.0, 22.0)),
+                                        )
+                                        .on_hover_text("Snap bubble under Sol icon");
+                                    over_interactive_control |= dock_btn.hovered() || dock_btn.is_pointer_button_down_on();
+                                    if dock_btn.clicked() {
+                                        dock_clicked = true;
+                                    }
 
-                                        // Snap bubble back under Sol icon
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new("Dock").color(TEXT_MUTED).size(11.0))
-                                                    .fill(egui::Color32::TRANSPARENT)
-                                                    .stroke(egui::Stroke::NONE)
-                                                    .min_size(egui::vec2(34.0, 22.0)),
-                                            )
-                                            .on_hover_text("Snap bubble under Sol icon")
-                                            .clicked()
-                                        {
-                                            self.re_dock_requested = true;
-                                        }
+                                    let lang_lbl = self.snap.active_language.to_uppercase();
+                                    let lang_btn = ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new(lang_lbl).color(TEXT_SECONDARY).size(11.0))
+                                                .fill(BG_CONTROL)
+                                                .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                                .corner_radius(egui::CornerRadius::same(7))
+                                                .min_size(egui::vec2(28.0, 22.0)),
+                                        )
+                                        .on_hover_text("Switch language (EN / SV)");
+                                    over_interactive_control |= lang_btn.hovered() || lang_btn.is_pointer_button_down_on();
+                                    if lang_btn.clicked() {
+                                        self.toggle_language();
+                                    }
 
-                                        // Language pill (EN / SV)
-                                        let lang_lbl = self.snap.active_language.to_uppercase();
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new(lang_lbl).color(TEXT_SECONDARY).size(11.0))
-                                                    .fill(BG_CONTROL)
-                                                    .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
-                                                    .corner_radius(egui::CornerRadius::same(7))
-                                                    .min_size(egui::vec2(28.0, 22.0)),
-                                            )
-                                            .on_hover_text("Switch language (EN / SV)")
-                                            .clicked()
-                                        {
-                                            self.toggle_language();
-                                        }
-
-                                        // Segmented [ Text | Voice ] toggle (right-to-left layout draws Voice first, then Text)
-                                        let is_voice = self.snap.response_mode == ResponseMode::Voice;
-                                        egui::Frame::NONE
-                                            .fill(BG_RAISED)
-                                            .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
-                                            .corner_radius(egui::CornerRadius::same(8))
-                                            .inner_margin(egui::Margin::same(2))
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                let v_btn = ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Voice")
-                                                                .color(if is_voice { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
-                                                                .size(11.0),
-                                                        )
-                                                        .fill(if is_voice { ACCENT_SOLAR } else { egui::Color32::TRANSPARENT })
-                                                        .stroke(egui::Stroke::NONE)
-                                                        .corner_radius(egui::CornerRadius::same(6))
-                                                        .min_size(egui::vec2(44.0, 20.0)),
+                                    let is_voice = self.snap.response_mode == ResponseMode::Voice;
+                                    egui::Frame::NONE
+                                        .fill(BG_RAISED)
+                                        .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::same(2))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let v_btn = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Voice")
+                                                            .color(if is_voice { egui::Color32::from_rgb(18, 18, 22) } else { TEXT_SECONDARY })
+                                                            .size(11.0),
                                                     )
-                                                    .on_hover_text("Direct Gemini Voice");
-                                                if v_btn.clicked() && !is_voice {
-                                                    self.toggle_mode(ResponseMode::Voice);
-                                                }
-                                                let t_btn = ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Text")
-                                                                .color(if !is_voice { TEXT_PRIMARY } else { TEXT_SECONDARY })
-                                                                .size(11.0),
-                                                        )
-                                                        .fill(if !is_voice { BG_CONTROL_ACTIVE } else { egui::Color32::TRANSPARENT })
-                                                        .stroke(egui::Stroke::NONE)
-                                                        .corner_radius(egui::CornerRadius::same(6))
-                                                        .min_size(egui::vec2(40.0, 20.0)),
+                                                    .fill(if is_voice { ACCENT_SOLAR } else { egui::Color32::TRANSPARENT })
+                                                    .stroke(egui::Stroke::NONE)
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(44.0, 20.0)),
+                                                )
+                                                .on_hover_text("Direct Gemini Voice");
+                                            over_interactive_control |= v_btn.hovered() || v_btn.is_pointer_button_down_on();
+                                            if v_btn.clicked() && !is_voice {
+                                                self.toggle_mode(ResponseMode::Voice);
+                                            }
+                                            let t_btn = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Text")
+                                                            .color(if !is_voice { TEXT_PRIMARY } else { TEXT_SECONDARY })
+                                                            .size(11.0),
                                                     )
-                                                    .on_hover_text("Instant Skydive text");
-                                                if t_btn.clicked() && is_voice {
-                                                    self.toggle_mode(ResponseMode::Text);
-                                                }
-                                            });
-                                    });
-                                })
-                                .response;
-                            if header_resp.drag_started() {
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
+                                                    .fill(if !is_voice { BG_CONTROL_ACTIVE } else { egui::Color32::TRANSPARENT })
+                                                    .stroke(egui::Stroke::NONE)
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(40.0, 20.0)),
+                                                )
+                                                .on_hover_text("Instant Skydive text");
+                                            over_interactive_control |= t_btn.hovered() || t_btn.is_pointer_button_down_on();
+                                            if t_btn.clicked() && is_voice {
+                                                self.toggle_mode(ResponseMode::Text);
+                                            }
+                                        });
+                                });
+                            });
 
                             ui.add_space(8.0);
 
@@ -710,7 +776,7 @@ impl SolDynamicIslandApp {
                                 ui.add_space(8.0);
                             }
 
-                            // 3. LIVE STREAMING CONVERSATION CARD
+                            // 3. LIVE STREAMING CONVERSATION CARD (also click-and-draggable directly!)
                             egui::Frame::NONE
                                 .fill(BG_RAISED)
                                 .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
@@ -761,7 +827,7 @@ impl SolDynamicIslandApp {
 
                             ui.add_space(10.0);
 
-                            // 4. SKYDIVE HYBRID TEXT INPUT BAR (seamless typing + voice switching)
+                            // 4. SKYDIVE HYBRID TEXT INPUT BAR
                             ui.horizontal(|ui| {
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut self.input_draft)
@@ -773,25 +839,25 @@ impl SolDynamicIslandApp {
                                         .desired_width(BUBBLE_W - 118.0)
                                         .margin(egui::Margin::symmetric(10, 7)),
                                 );
+                                over_interactive_control |= edit.hovered() || edit.has_focus() || edit.is_pointer_button_down_on();
                                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                     self.submit_input();
                                 }
                                 let busy = self.snap.streaming
                                     || matches!(self.snap.state, UiPillState::Speaking | UiPillState::Thinking);
                                 if busy {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(egui::RichText::new("Stop").color(TEXT_PRIMARY).size(12.0))
-                                                .fill(egui::Color32::from_rgb(138, 52, 52))
-                                                .corner_radius(egui::CornerRadius::same(8))
-                                                .min_size(egui::vec2(54.0, 30.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let stop_btn = ui.add(
+                                        egui::Button::new(egui::RichText::new("Stop").color(TEXT_PRIMARY).size(12.0))
+                                            .fill(egui::Color32::from_rgb(138, 52, 52))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .min_size(egui::vec2(54.0, 30.0)),
+                                    );
+                                    over_interactive_control |= stop_btn.hovered() || stop_btn.is_pointer_button_down_on();
+                                    if stop_btn.clicked() {
                                         self.trigger_stop();
                                     }
-                                } else if ui
-                                    .add(
+                                } else {
+                                    let send_btn = ui.add(
                                         egui::Button::new(
                                             egui::RichText::new("Send")
                                                 .color(egui::Color32::from_rgb(18, 18, 22))
@@ -800,10 +866,11 @@ impl SolDynamicIslandApp {
                                         .fill(TEXT_PRIMARY)
                                         .corner_radius(egui::CornerRadius::same(8))
                                         .min_size(egui::vec2(54.0, 30.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.submit_input();
+                                    );
+                                    over_interactive_control |= send_btn.hovered() || send_btn.is_pointer_button_down_on();
+                                    if send_btn.clicked() {
+                                        self.submit_input();
+                                    }
                                 }
                             });
 
@@ -826,18 +893,17 @@ impl SolDynamicIslandApp {
                                     .size(10.5),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(if self.show_mixer { "Hide mix" } else { "Mix" })
-                                                    .color(TEXT_MUTED)
-                                                    .size(10.5),
-                                            )
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .stroke(egui::Stroke::NONE),
+                                    let mix_btn = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if self.show_mixer { "Hide mix" } else { "Mix" })
+                                                .color(TEXT_MUTED)
+                                                .size(10.5),
                                         )
-                                        .clicked()
-                                    {
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE),
+                                    );
+                                    over_interactive_control |= mix_btn.hovered() || mix_btn.is_pointer_button_down_on();
+                                    if mix_btn.clicked() {
                                         self.show_mixer = !self.show_mixer;
                                     }
                                 });
@@ -848,17 +914,39 @@ impl SolDynamicIslandApp {
                                 ui.separator();
                                 ui.add_space(4.0);
                                 let mut changed = false;
-                                changed |= ui.add(egui::Slider::new(&mut self.persona.sliders.behaglig, 0..=100).text("Warm")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut self.persona.sliders.bestamd, 0..=100).text("Direct")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut self.persona.sliders.flortig, 0..=100).text("Playful")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut self.persona.sliders.sexig, 0..=100).text("Sultry")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut self.persona.sliders.rolig, 0..=100).text("Witty")).changed();
+                                for (lbl, val) in [
+                                    ("Warm", &mut self.persona.sliders.behaglig),
+                                    ("Direct", &mut self.persona.sliders.bestamd),
+                                    ("Playful", &mut self.persona.sliders.flortig),
+                                    ("Sultry", &mut self.persona.sliders.sexig),
+                                    ("Witty", &mut self.persona.sliders.rolig),
+                                ] {
+                                    let r = ui.add(egui::Slider::new(val, 0..=100).text(lbl));
+                                    over_interactive_control |= r.hovered() || r.dragged() || r.is_pointer_button_down_on();
+                                    changed |= r.changed();
+                                }
                                 if changed {
                                     let _ = self.persona.save_to(&self.persona_path);
                                 }
                             }
                         });
                 });
+
+            if dock_clicked {
+                self.snap_bubble_under_icon();
+            }
+
+            // Effortless click-and-drag ANYWHERE on the Bubble (header, card, reply area, background, footer)!
+            if !self.drag.active && !over_interactive_control {
+                if bctx.input(|i| i.pointer.has_pointer()) {
+                    bctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if bctx.input(|i| i.pointer.primary_pressed()) {
+                    self.begin_win_drag(true, false);
+                }
+            } else if self.drag.active && self.drag.is_bubble {
+                bctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
         });
     }
 }
@@ -874,7 +962,21 @@ impl eframe::App for SolDynamicIslandApp {
             self.snap = s.clone();
         }
 
-        // Auto-pop the Skydive bubble whenever a fresh reply/stream/annotation arrives!
+        // Position root Sol Icon Pill ONCE at saved physical pixel coordinates (top-right corner by default!)
+        if !self.icon_positioned_once {
+            if !is_valid_window(self.icon_hwnd) {
+                self.icon_hwnd = find_own_window_by_title("Sol");
+            }
+            if self.icon_hwnd != 0 {
+                move_window_px(self.icon_hwnd, self.icon_px[0], self.icon_px[1]);
+                self.icon_positioned_once = true;
+            }
+        }
+
+        // Step active Win32 1:1 hardware drag for whichever window (Icon or Bubble) the user is holding!
+        let actively_dragging = self.step_win_drag();
+
+        // Auto-pop the Skydive bubble whenever a fresh reply/stream/annotation arrives
         let new_activity = self.snap.streaming
             || self.active_annotation().is_some()
             || (!self.snap.last_reply.is_empty() && self.snap.last_reply != self.last_seen_reply);
@@ -882,7 +984,11 @@ impl eframe::App for SolDynamicIslandApp {
             self.last_seen_reply = self.snap.last_reply.clone();
             if !self.bubble_open && !self.bubble_user_closed {
                 self.bubble_open = true;
+                self.bubble_positioned_once = false;
             } else if self.snap.streaming || self.active_annotation().is_some() {
+                if !self.bubble_open {
+                    self.bubble_positioned_once = false;
+                }
                 self.bubble_open = true;
                 self.bubble_user_closed = false;
             }
@@ -897,22 +1003,14 @@ impl eframe::App for SolDynamicIslandApp {
             self.stealth_windows_applied = apply_stealth_to_all_own_windows();
         }
 
-        // Persist user-dragged Sol Icon position automatically
-        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
-            let p = outer.min;
-            if self.icon_pos.is_none_or(|prev| prev.distance(p) > 2.0) {
-                self.icon_pos = Some(p);
-                self.save_layout_throttled();
-            }
-        }
-
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
         self.last_frame = Instant::now();
         self.phase += dt;
 
         let accent = self.accent_color();
+        let mut over_pill_button = false;
 
-        // ROOT VIEWPORT: Compact Movable SOL Trigger Pill (Skydive-grade hardware polish)
+        // ROOT VIEWPORT: Compact Movable SOL Trigger Pill (click anywhere to toggle bubble, drag anywhere to move!)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
             .show(ui, |ui| {
@@ -926,9 +1024,7 @@ impl eframe::App for SolDynamicIslandApp {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Clickable + Draggable bespoke geometric Sol emblem
-                            let (orb_rect, orb_resp) =
-                                ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click_and_drag());
+                            let (orb_rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                             Self::paint_sol_emblem(
                                 ui.painter(),
                                 orb_rect.center(),
@@ -937,30 +1033,13 @@ impl eframe::App for SolDynamicIslandApp {
                                 accent,
                                 self.phase,
                             );
-                            if orb_resp.drag_started() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            } else if orb_resp.clicked() {
-                                self.bubble_open = !self.bubble_open;
-                                self.bubble_user_closed = !self.bubble_open;
-                            }
 
-                            // Center label acts as effortless drag handle + click-to-toggle
-                            let lbl_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&self.snap.status_line)
-                                        .color(TEXT_PRIMARY)
-                                        .size(12.5),
-                                )
-                                .sense(egui::Sense::click_and_drag()),
+                            ui.label(
+                                egui::RichText::new(&self.snap.status_line)
+                                    .color(TEXT_PRIMARY)
+                                    .size(12.5),
                             );
-                            if lbl_resp.drag_started() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            } else if lbl_resp.clicked() {
-                                self.bubble_open = !self.bubble_open;
-                                self.bubble_user_closed = !self.bubble_open;
-                            }
 
-                            // Right-aligned quick Text / Voice pill switch right on the trigger icon!
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let is_voice = self.snap.response_mode == ResponseMode::Voice;
                                 let chip_txt = if is_voice { "Voice" } else { "Text" };
@@ -981,6 +1060,7 @@ impl eframe::App for SolDynamicIslandApp {
                                         .min_size(egui::vec2(44.0, 24.0)),
                                     )
                                     .on_hover_text("Toggle Skydive Text / Gemini Voice");
+                                over_pill_button |= btn.hovered() || btn.is_pointer_button_down_on();
                                 if btn.clicked() {
                                     self.toggle_mode(if is_voice {
                                         ResponseMode::Text
@@ -993,16 +1073,33 @@ impl eframe::App for SolDynamicIslandApp {
                     });
             });
 
+        // Effortless click-and-drag ANYWHERE on the Sol Icon Pill (short click toggles bubble, drag >=3px moves pill 1:1!)
+        if !self.drag.active && !over_pill_button {
+            if ctx.input(|i| i.pointer.has_pointer()) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                self.begin_win_drag(false, true);
+            }
+        } else if self.drag.active && !self.drag.is_bubble {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
         // INDEPENDENT MOVABLE SKYDIVE TEXT BUBBLE VIEWPORT
         if self.bubble_open {
             self.render_skydive_bubble(&ctx);
+        } else {
+            self.bubble_positioned_once = false;
+            self.last_sent_bubble_h = 0.0;
         }
 
-        // Smooth 60 FPS repaint when animating waveform/thinking, calm 120 ms tick when idle (low GPU/CPU!)
-        if self.snap.streaming || !matches!(self.snap.state, UiPillState::Idle) {
+        // Continuous full-rate repaint while dragging so movement is 120+ Hz silky smooth!
+        if actively_dragging || self.drag.active {
+            ctx.request_repaint();
+        } else if self.snap.streaming || !matches!(self.snap.state, UiPillState::Idle) {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(90));
         }
     }
 }
