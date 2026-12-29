@@ -247,8 +247,8 @@ pub fn build_gemini_contents(
     user_msg: &str,
     inline_jpeg_b64: Option<&str>,
 ) -> Vec<Value> {
-    // Keep up to 24 messages (12 full conversation exchanges) so multi-turn reasoning & follow-ups stay deeply coherent!
-    let start = history.len().saturating_sub(24);
+    // Keep up to 12 recent messages (6 full exchanges) for crisp, low-latency Gemini context while long-term memory lives in redb!
+    let start = history.len().saturating_sub(12);
     let mut turns: Vec<(&'static str, String)> = Vec::new();
     for m in &history[start..] {
         let safe_txt = redact_secrets_for_cloud(&m.content);

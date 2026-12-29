@@ -817,8 +817,98 @@ pub fn send_hotkey(combo: &str) -> Result<String> {
     Ok(format!("Skickade kortkommando '{combo}'"))
 }
 
+fn draw_som_markers(
+    rgb: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    marks: &[(usize, i32, i32, i32, i32)],
+) {
+    // 3x5 tiny bitmap glyphs for digits 0-9 (3 bits per row, 5 rows)
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7], // 0
+        [2, 6, 2, 2, 7], // 1
+        [7, 1, 7, 4, 7], // 2
+        [7, 1, 7, 1, 7], // 3
+        [5, 5, 7, 1, 1], // 4
+        [7, 4, 7, 1, 7], // 5
+        [7, 4, 7, 5, 7], // 6
+        [7, 1, 2, 2, 2], // 7
+        [7, 5, 7, 5, 7], // 8
+        [7, 5, 7, 1, 7], // 9
+    ];
+    let mut put = |x: i32, y: i32, r: u8, g: u8, b: u8| {
+        if x >= 0 && y >= 0 && (x as u32) < dst_w && (y as u32) < dst_h {
+            let idx = (y as u32 * dst_w + x as u32) as usize * 3;
+            rgb[idx] = r;
+            rgb[idx + 1] = g;
+            rgb[idx + 2] = b;
+        }
+    };
+    if src_w <= 0 || src_h <= 0 {
+        return;
+    }
+    for &(id, mx, my, mw, mh) in marks.iter().take(16) {
+        if mw <= 0 || mh <= 0 {
+            continue;
+        }
+        let rx0 = (((mx - src_x) as i64 * dst_w as i64) / src_w as i64) as i32;
+        let ry0 = (((my - src_y) as i64 * dst_h as i64) / src_h as i64) as i32;
+        let rx1 = ((((mx + mw) - src_x) as i64 * dst_w as i64) / src_w as i64) as i32;
+        let ry1 = ((((my + mh) - src_y) as i64 * dst_h as i64) / src_h as i64) as i32;
+        if rx1 < 0 || ry1 < 0 || rx0 >= dst_w as i32 || ry0 >= dst_h as i32 {
+            continue;
+        }
+        let x0 = rx0.clamp(0, dst_w as i32 - 1);
+        let y0 = ry0.clamp(0, dst_h as i32 - 1);
+        let x1 = rx1.clamp(0, dst_w as i32 - 1);
+        let y1 = ry1.clamp(0, dst_h as i32 - 1);
+        for x in x0..=x1 {
+            put(x, y0, 232, 168, 90);
+            put(x, y1, 232, 168, 90);
+        }
+        for y in y0..=y1 {
+            put(x0, y, 232, 168, 90);
+            put(x1, y, 232, 168, 90);
+        }
+        // Compact high-contrast numbered badge at top-left of bounding box
+        let label = id.to_string();
+        let bw = (label.len() as i32) * 4 + 3;
+        let bh = 7;
+        for by in 0..bh {
+            for bx in 0..bw {
+                put(x0 + bx, y0 + by, 18, 20, 26);
+            }
+        }
+        for (di, ch) in label.bytes().enumerate() {
+            if let Some(d) = (ch as char).to_digit(10) {
+                let glyph = DIGITS[d as usize];
+                for (row, &bits) in glyph.iter().enumerate() {
+                    for col in 0..3 {
+                        if (bits & (1 << (2 - col))) != 0 {
+                            put(x0 + 2 + (di as i32) * 4 + col, y0 + 1 + row as i32, 248, 210, 120);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Fast native Win32 GDI capture of Monitor `1` (primary), `2` (secondary), or `0` (active foreground window's monitor) (<25 ms!).
 pub fn capture_monitor_jpeg(screen_index: usize, max_width: u32) -> Result<(Vec<u8>, u32, u32, f64, String)> {
+    capture_monitor_jpeg_with_marks(screen_index, max_width, &[])
+}
+
+/// Captures Monitor `1`, `2`, or `0` (active) and overlays Visual Set-of-Marks (SoM) `[1]..[16]` bounding boxes (<1 ms overhead!).
+pub fn capture_monitor_jpeg_with_marks(
+    screen_index: usize,
+    max_width: u32,
+    marks: &[(usize, i32, i32, i32, i32)],
+) -> Result<(Vec<u8>, u32, u32, f64, String)> {
     let t0 = std::time::Instant::now();
     let mons = enumerate_monitors();
     let mut ordered: Vec<&MonitorInfo> = mons.iter().collect();
@@ -910,6 +1000,10 @@ pub fn capture_monitor_jpeg(screen_index: usize, max_width: u32) -> Result<(Vec<
             }
         }
 
+        if !marks.is_empty() {
+            draw_som_markers(&mut rgb, dst_w, dst_h, src_x, src_y, width, height, marks);
+        }
+
         let mut jpeg = Vec::with_capacity(64 * 1024);
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75);
         enc.encode(&rgb, dst_w, dst_h, image::ExtendedColorType::Rgb8)?;
@@ -942,5 +1036,12 @@ mod security_tests {
         ];
         assert_eq!(monitor_index_for_point(100, 100, &mons), 1);
         assert_eq!(monitor_index_for_point(2700, 50, &mons), 2);
+    }
+
+    #[test]
+    fn som_markers_draw_numbered_box_without_panicking() {
+        let mut rgb = vec![0u8; 320 * 180 * 3];
+        draw_som_markers(&mut rgb, 320, 180, 0, 0, 1920, 1080, &[(1, 100, 100, 200, 80)]);
+        assert!(rgb.iter().any(|&v| v > 0));
     }
 }

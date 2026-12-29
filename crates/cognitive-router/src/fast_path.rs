@@ -444,15 +444,23 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
 
     // Explicit Self-Shutdown (<1 ms, guarded against questions like "hur stänger man av Sol?")
     if !is_question
-        && word_count <= 9
+        && word_count <= 10
         && (low.contains("stäng av dig")
             || low.contains("stäng av sol")
+            || low.contains("stäng ner dig")
+            || low.contains("stäng ner sol")
             || low.contains("avsluta sol")
             || low.contains("avsluta dig")
             || low.contains("shut yourself down")
             || low.contains("shut down sol")
+            || low.contains("shut off yourself")
+            || low.contains("shut yourself off")
             || low.contains("turn yourself off")
+            || low.contains("turn off yourself")
             || low.contains("turn off sol")
+            || low.contains("power off sol")
+            || low.contains("close sol")
+            || low.contains("quit sol")
             || low.contains("exit sol")
             || low.contains("close yourself"))
     {

@@ -7,7 +7,7 @@ use cognitive_router::{
 };
 use integrations::{fetch_smhi_weather, read_document_markdown, ChromeBridge, WizController};
 use os_navigator::{
-    active_window_context, capture_primary_screen_jpeg, click_at, close_window_by_title,
+    active_window_context, click_at, close_window_by_title,
     enumerate_visible_windows, focus_editor_type_and_verify, focus_window_by_title,
     launch_any_windows_app, paste_text_with_clipboard_restore, send_hotkey, shell_open_safe,
     type_unicode_text, ActionLadder, FastFileIndex,
@@ -493,6 +493,7 @@ impl SolAgentRuntime {
         }
 
         let mut uia_ctrl_count = 0usize;
+        let mut som_marks: Vec<(usize, i32, i32, i32, i32)> = Vec::new();
         let fell_back;
         let uia_summary = {
             let mut l = self.ladder.lock();
@@ -508,11 +509,20 @@ impl SolAgentRuntime {
                         .controls
                         .iter()
                         .take(16)
-                        .map(|c| {
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let mark_id = i + 1;
                             if c.width > 0 && c.height > 0 {
-                                format!("{} [{}] @({},{})", c.name, c.control_type, c.x + c.width / 2, c.y + c.height / 2)
+                                som_marks.push((mark_id, c.x, c.y, c.width, c.height));
+                                format!(
+                                    "[#{mark_id}] {} [{}] @({},{})",
+                                    c.name,
+                                    c.control_type,
+                                    c.x + c.width / 2,
+                                    c.y + c.height / 2
+                                )
                             } else {
-                                format!("{} [{}]", c.name, c.control_type)
+                                format!("[#{mark_id}] {} [{}]", c.name, c.control_type)
                             }
                         })
                         .collect();
@@ -535,8 +545,13 @@ impl SolAgentRuntime {
         if has_pw_field {
             cap_note = " | [PRIVACY] Lösenordsfält upptäckt — skärmdump blockerad (endast UIA-text).".into();
         } else if include_vision_vlm {
-            if let Ok((jpeg, w, h, cap_ms, mon_lbl)) = os_navigator::capture_monitor_jpeg(screen, 768) {
-                cap_note = format!(" | Skärmbild {mon_lbl} ({w}x{h} JPEG, {cap_ms:.0} ms)");
+            if let Ok((jpeg, w, h, cap_ms, mon_lbl)) =
+                os_navigator::capture_monitor_jpeg_with_marks(screen, 768, &som_marks)
+            {
+                cap_note = format!(
+                    " | Skärmbild {mon_lbl} ({w}x{h} JPEG + {} SoM-markeringar, {cap_ms:.0} ms)",
+                    som_marks.len()
+                );
                 jpeg_b64 = Some(B64.encode(&jpeg));
             }
         } else if fell_back || uia_ctrl_count < 4 {
@@ -3021,6 +3036,7 @@ impl SolAgentRuntime {
                     "weather_smhi",
                     "wiz_lights",
                     "inspect_screen",
+                    "window_control",
                     "launch_app",
                     "ui_interact",
                     "browser_agent",
