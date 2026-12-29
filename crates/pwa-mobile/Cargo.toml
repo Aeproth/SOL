@@ -1,0 +1,20 @@
+[package]
+name = "pwa-mobile"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sol-types.workspace = true
+cognitive-router.workspace = true
+integrations.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+qrcode.workspace = true
+rand.workspace = true

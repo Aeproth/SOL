@@ -1,0 +1,62 @@
+# SOL-OS Vendored Open-Source Ecosystem Manifest (#369-#373, #699)
+# Tracks audited open-source repos adapted or integrated into sol-os.
+
+[repos.voicestudio]
+url = "https://github.com/debpalash/VoiceStudio"
+license = "MIT / Apache-2.0 (OmniVoice)"
+integration = "workers/voicestudio-worker (k2-fsa/OmniVoice 24kHz zero-shot sv/en)"
+
+[repos.omnivoice]
+url = "https://github.com/k2-fsa/OmniVoice"
+license = "Apache-2.0"
+integration = "workers/voicestudio-worker (PyTorch CUDA FP16 + FlashInfer/CUDA Graphs)"
+
+[repos.iceoryx2]
+url = "https://github.com/eclipse-iceoryx/iceoryx2"
+license = "Apache-2.0 / MIT"
+integration = "crates/voice-bridge (Rust 0.11.0) <-> workers/voicestudio-worker (Python 0.11.0)"
+
+[repos.opensky]
+url = "https://github.com/Abhishek764/opensky"
+license = "MIT"
+integration = "crates/os-navigator (Dedicated STA UIA, Tree-Pruning, Settle Detection, Mouse Interrupt)"
+
+[repos.openultron]
+url = "https://github.com/codeWithNitish01/OpenUltron"
+license = "MIT"
+integration = "crates/core-daemon & crates/speech-gate (Instant Commands, Voice ID, Doctor, Redaction)"
+
+[repos.nvidia_personaplex]
+url = "https://github.com/NVIDIA/personaplex"
+license = "MIT / NVIDIA Open Model"
+integration = "Architectural patterns: Hybrid Prompting, KV Pinning/Persona Anchor, GPU_IDLE_TIMEOUT, Full-Duplex Barge-In"
+
+[repos.nvidia_nemotron]
+url = "https://github.com/NVIDIA-AI-Blueprints/nemotron-voice-agent"
+license = "Apache-2.0"
+integration = "Architectural patterns: Frontend/Backend Live Delegation, Streaming Prefill, NeMo Anonymizer, Switchyard"
+
+[repos.deepfilternet]
+url = "https://github.com/Rikorose/DeepFilterNet"
+license = "MIT / Apache-2.0"
+integration = "crates/audio-engine (real-time noise suppression front-end)"
+
+[repos.pipecat_smart_turn]
+url = "https://github.com/pipecat-ai/smart-turn"
+license = "BSD-2-Clause"
+integration = "crates/speech-gate (acoustic+semantic turn detection & LatencyMeter)"
+
+[repos.app_audio_router]
+url = "https://github.com/Eververdants/AppAudioRouter"
+license = "MIT"
+integration = "crates/audio-engine (Windows WASAPI per-app audio routing & smooth ducking)"
+
+[repos.markitdown]
+url = "https://github.com/microsoft/markitdown"
+license = "MIT"
+integration = "workers/doc-vision-worker (PDF/DOCX/XLSX/HTML -> clean Markdown)"
+
+[repos.mcp_rust_sdk]
+url = "https://github.com/modelcontextprotocol/rust-sdk"
+license = "MIT"
+integration = "crates/sandbox-runtime (rmcp 3.17 universal MCP client)"

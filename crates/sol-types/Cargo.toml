@@ -1,0 +1,12 @@
+[package]
+name = "sol-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "SOL Browser Bridge",
+  "version": "1.0.0",
+  "description": "Ultra-thin Native Messaging & WebSocket bridge exposing active Chrome tab URL, clean DOM text, selection, and JSON-LD metadata to local sol.exe (#669, #672).",
+  "permissions": ["activeTab", "tabs", "scripting", "nativeMessaging"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+[package]
+name = "core-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sol"
+path = "src/main.rs"
+
+[dependencies]
+sol-types.workspace = true
+audio-engine.workspace = true
+speech-gate.workspace = true
+voice-bridge.workspace = true
+cognitive-router.workspace = true
+memory-graph.workspace = true
+os-navigator.workspace = true
+sandbox-runtime.workspace = true
+integrations.workspace = true
+ui-overlay.workspace = true
+pwa-mobile.workspace = true
+
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+mimalloc.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+sysinfo.workspace = true
+nvml-wrapper.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+regex.workspace = true
+axum.workspace = true
+windows.workspace = true

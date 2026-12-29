@@ -1,0 +1,121 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sol-types",
+    "crates/audio-engine",
+    "crates/speech-gate",
+    "crates/voice-bridge",
+    "crates/cognitive-router",
+    "crates/memory-graph",
+    "crates/os-navigator",
+    "crates/sandbox-runtime",
+    "crates/integrations",
+    "crates/ui-overlay",
+    "crates/pwa-mobile",
+    "crates/core-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+sol-types = { path = "crates/sol-types" }
+audio-engine = { path = "crates/audio-engine" }
+speech-gate = { path = "crates/speech-gate" }
+voice-bridge = { path = "crates/voice-bridge" }
+cognitive-router = { path = "crates/cognitive-router" }
+memory-graph = { path = "crates/memory-graph" }
+os-navigator = { path = "crates/os-navigator" }
+sandbox-runtime = { path = "crates/sandbox-runtime" }
+integrations = { path = "crates/integrations" }
+ui-overlay = { path = "crates/ui-overlay" }
+pwa-mobile = { path = "crates/pwa-mobile" }
+
+# Async, concurrency & performance
+tokio = { version = "1.55", features = ["full"] }
+mimalloc = { version = "3.7", default-features = false }
+flume = "0.12"
+core_affinity = "0.8"
+parking_lot = "0.13"
+dashmap = "6.2"
+
+# Telemetry, errors & serialization
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+anyhow = "1.0"
+uuid = { version = "1.30", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.13"
+base64 = "0.23"
+sha2 = "0.11"
+rand = "0.10"
+
+# Networking, HTTP/2 & WebSockets
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2", "gzip"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+
+# Audio, DSP & Zero-Copy IPC
+cpal = "0.18"
+hound = "3.5"
+rustfft = "6.4"
+iceoryx2 = "0.11"
+
+# Memory, Crypto & Compression
+redb = "5.0"
+age = "0.13"
+zstd = "0.14"
+
+# Sandbox, Terminal & MCP
+wasmtime = "52.0"
+portable-pty = "0.9"
+rmcp = "3.17"
+
+# OS Automation, Vision, GPU & System
+uiautomation = "0.26"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+sysinfo = "0.40"
+nvml-wrapper = "0.13"
+scraper = "0.29"
+qrcode = "0.15"
+clap = { version = "4.6", features = ["derive"] }
+
+# UI: Apple-Minimalist WGPU + egui + Terminal TUI
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.38"
+ratatui = "0.30"
+crossterm = "0.29"
+
+# Windows APIs (COM, WASAPI, WinEventHook, DXGI, DPAPI, OCR, IP Helper, DisplayAffinity, Game Mode)
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Accessibility",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"           # ~98% of fat LTO speed while staying safely inside 16 GB RAM during MSVC link!
+codegen-units = 4
+strip = false
+panic = "unwind"

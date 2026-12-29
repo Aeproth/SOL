@@ -1,0 +1,10 @@
+[project]
+name = "sol-doc-vision-worker"
+version = "0.1.0"
+description = "Isolated uv-managed MarkItDown + YouTube Transcript + yt-dlp worker for SOL-OS (#254, #407-#408, #662)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "markitdown>=0.1.10",
+    "youtube-transcript-api>=1.2.6",
+    "yt-dlp>=2026.12.12",
+]

@@ -1,0 +1,24 @@
+# Local WiZ Smart Bulbs Configuration (Copy to `config/wiz_devices.toml` locally — gitignored!)
+# Local UDP Port 38899 — Zero Cloud Latency (<50 ms, 0 LLM tokens)
+
+[[bulbs]]
+name = "desk_lamp"
+alias = ["desk", "skrivbord", "skrivbordslampa"]
+ip = "192.168.1.50"
+mac = "000000000000"
+module = "ESP25_SHRGB_01"
+firmware = "1.38.0"
+signal_bulb = true
+
+[scenes.focus]
+temp = 4500
+dimming = 85
+
+[scenes.late_night]
+temp = 2200
+dimming = 18
+
+[signals]
+leave_amber = [255, 165, 40]
+vip_cyan = [40, 200, 255]
+urgent_coral = [255, 85, 70]

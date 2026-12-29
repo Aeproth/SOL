@@ -1,0 +1,46 @@
+# Rust build outputs
+/target/
+
+# Local private data, encrypted vaults, databases, browser profiles & models
+/data/
+/models/
+/assets/models/*.onnx
+/assets/voice/*.wav
+/assets/voice/*.pt
+/assets/voice/*.bin
+/assets/voice/fillers/
+!/assets/voice/.gitkeep
+
+# Local personal config, bio & device IPs/MACs (use *.example.* templates in Git!)
+/config/persona.md
+/config/shared_lore.md
+/config/wiz_devices.toml
+/config/*.bak
+
+# Local IDE / agent dev tooling (never part of SOL-OS runtime)
+/.agents/
+/spec.md
+
+# Python uv virtual environments & bytecode
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# Vendored reference repos
+/vendor/*/
+/third_party/
+
+# Secrets & OS noise (SOL stores secrets in Windows DPAPI — never commit .env or tokens!)
+.env
+.env.*
+!.env.example
+*.secret
+*.pem
+*.key
+credentials.json
+token.json
+secrets/
+.secrets/
+*.log
+.DS_Store
+Thumbs.db

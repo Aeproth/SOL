@@ -1,0 +1,18 @@
+[package]
+name = "memory-graph"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sol-types.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+regex.workspace = true
+redb.workspace = true
+age.workspace = true
+zstd.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true

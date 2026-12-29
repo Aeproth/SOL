@@ -1,0 +1,210 @@
+# SOL — Master Configuration (sol-os)
+# Hardware-calibrated for Windows 11 Pro, AMD Ryzen 7 5700X (8C/16T), 16 GB RAM, NVIDIA RTX 3060 Ti (8 GB VRAM)
+# Future-ready for 32 GB RAM + Qwen4-35B-A3B local MoE upgrade!
+
+[general]
+assistant_name = "Sol"
+primary_language = "en-US"          # Authoritative default conversation language ("en"); sticky until explicit switch!
+secondary_language = "sv-SE"
+auto_code_switch = false            # Sticky language lock: never switch on accidental words/names
+air_gap_offline = false
+incognito_default = false
+log_spoken_words = false            # OPENSKY_LOG_WORDS=0 privacy default (#389)
+hot_reload_ms = 250
+
+[hardware]
+# Active profile: "auto" | "rtx3060ti_8gb_16gb" | "upgrade_32gb_qwen4_35b"
+active_hardware_profile = "auto"
+vram_total_mib = 8192
+vram_budget_hybrid_mib = 6600
+vram_budget_local_mib = 6400
+vram_game_mode_max_mib = 128
+ram_budget_core_mib = 2200
+gpu_idle_timeout_secs = 3600        # 60 min idle keeps OmniVoice warm (prevents 19s mid-session reloads; Game Mode still unloads instantly!)
+gpu_thermal_throttle_c = 80
+pin_audio_thread_core = 0           # Core affinity for RT audio thread (#474)
+set_high_perf_power_plan = false    # Opt-in power plan toggle (#307)
+
+[router]
+# 4-Tier Model Routing: L0 Deterministic Rust -> L1 Fast Cloud/Local -> L2 Deep Cloud/Local -> L3 Seamless Ollama Failover
+prefer_local_when_no_api_key = true
+prefer_cloud_brain = true           # Set true + GEMINI_API_KEY in DPAPI/.env to route voice to Gemini & free ~3.5 GB Ollama VRAM!
+daily_cloud_budget_usd = 2.00       # Hard Daily Budget Cap (#390)
+daily_cloud_max_tokens = 250000
+cloud_health_probe_secs = 600       # Auto-return check when on failover (#171)
+semantic_cache_similarity = 0.92
+semantic_cache_ttl_secs = 3600
+max_voice_fast_tokens = 72          # Crisp 1-2 spoken sentences (#184, #310, #615)
+progressive_disclosure = true
+freshness_default_days = 30         # 30-day recency gate (#374-#377)
+anti_sycophancy_enabled = true      # (#350-#353)
+critic_builder_enabled = true       # (#508)
+pre_mortem_enabled = true           # (#659)
+
+[router.gemini]
+enabled = true                      # Activated automatically when key exists in Windows DPAPI vault
+endpoint = "https://generativelanguage.googleapis.com/v1beta"
+fast_model = "gemini-3.5-flash-lite"    # Verified Free Tier stable (MINIMAL thinking, ~500 ms TTFT)
+balanced_model = "gemini-3.1-flash-lite" # Verified Free Tier fast fallback
+deep_model = "gemini-3.5-flash-lite"    # LOW thinking (~516 ms TTFT, avoids gemini-3.8-flash 503 stalls!)
+thinking_off_in_fast_mode = true
+context_caching = true
+timeout_ms = 20000
+
+[router.ollama]
+enabled = true
+endpoint = "http://127.0.0.1:11434"
+# Active local model profile: "rtx3060ti_8gb" (current) | "qwen4_35b_a3b_32gb" (one-line switch after 32 GB RAM upgrade!)
+active_local_profile = "rtx3060ti_8gb"
+keep_alive = "-1"
+timeout_ms = 30000
+
+[router.ollama.profiles.rtx3060ti_8gb]
+chat_model = "sol:latest"           # Levi's existing Qwen3.5 4.2B Q4_K_M + Vision CLIP (3.3 GB)
+fast_model = "qwen3.5:4b"           # 3.3 GB
+vision_model = "qwen3-vl:2b-instruct" # 1.9 GB
+deep_model = "sol:latest"
+num_ctx = 4096                      # Calibrated for Q8_0 KV-cache + Flash Attn + Dynamic Tool Filtering (<7.4 GiB live VRAM even with heavy desktop!)
+num_gpu = 99                        # Full GPU offload inside 8 GB VRAM
+kv_cache_quant = "q8_0"             # Compressed KV cache (#471)
+thinking_fast = false
+thinking_deep = true
+min_system_ram_gb = 14
+
+[router.ollama.profiles.qwen4_35b_a3b_32gb]
+# Ready-to-activate profile when upgrading to 32 GB RAM!
+# MoE (35B total / 3B active): pins hot experts + attention + KV cache to RTX 3060 Ti 8 GB VRAM,
+# streams cold MoE experts cleanly from 32 GB DDR4 RAM at high tokens/sec.
+chat_model = "qwen4:35b-a3b"
+fast_model = "qwen4:35b-a3b"
+vision_model = "qwen3-vl:2b-instruct"
+deep_model = "qwen4:35b-a3b"
+num_ctx = 32768
+num_gpu = 24                        # Partial MoE layer offload calibrated for 8 GB VRAM + 32 GB RAM
+kv_cache_quant = "q8_0"
+thinking_fast = false
+thinking_deep = true
+min_system_ram_gb = 28              # Auto-guard: warns and falls back to rtx3060ti_8gb if RAM < 28 GB!
+auto_promote_when_ram_detected = false
+
+[audio]
+input_sample_rate = 48000           # Matches DeepFilterNet3 natively
+vad_sample_rate = 16000
+output_sample_rate = 24000          # Matches Gemini 3.8 Flash TTS 24 kHz PCM natively
+buffer_ms = 10                      # Ultra-low 10 ms buffer (#298)
+aec3_enabled = true                 # Pure Rust WebRTC AEC3
+deep_filter_enabled = true          # Rust DeepFilterNet / spectral denoiser
+ducking_target_gain = 0.20          # Smooth 200 ms duck to 20% (#394, #650)
+ducking_fade_ms = 200
+barge_in_fade_ms = 20               # Click-free 20 ms cosine barge-in fade-out (bounded drain)
+master_eq_deesser = true            # Low-fatigue warm voice chain (#161, #536)
+master_room_reverb_mix = 0.015      # 1.5% natural room presence (#536)
+organic_micro_sounds = true         # Subtle Apple-style taps (#649)
+
+[speech_gate]
+always_on_hands_free = true         # (#602)
+push_to_talk_hotkey = "Ctrl+Shift+Space"
+push_to_mute_hotkey = "Ctrl+Alt+M"
+panic_kill_hotkey = "Ctrl+Alt+Escape" # <10 ms kill switch (#393)
+command_palette_hotkey = "Alt+Space"  # (#485)
+circle_to_search_hotkey = "Ctrl+Shift+X" # (#277)
+vad_silence_cmd_ms = 360            # Crisp post-speech silence cutoff for short turns (Smart-Turn holds incomplete pauses)
+vad_silence_sentence_ms = 440       # Natural low-latency sentence end cutoff
+vad_hesitation_ms = 1200            # Pause tolerance on "ehm..." (#555)
+vad_onset_ms = 80                   # Asymmetric onset hysteresis rejecting brief keyboard clacks/clicks
+eot_threshold = 0.68                # Swedish-calibrated Smart-Turn v3.2 end-of-turn probability threshold
+campplus_similarity_threshold = 0.56 # 3D-Speaker CAM++ 512-dim CPU speaker verification cosine threshold
+follow_up_window_secs = 12          # Wake-word-free follow-up (#610)
+biometric_voice_lock_enabled = true # Requires separate owner mic enrollment (`sol enroll-voice`)
+biometric_similarity_threshold = 0.72
+asd_min_confidence = 0.65           # Below 0.65 & >=0.50 -> subtle visual corner glow (#613)
+wake_words = ["sol", "hej sol", "hey sol", "soul"]
+discord_call_require_wake_word = true # (#612)
+
+[voice]
+source_desktop_wav = ""
+ref_dir = "assets/voice"
+transport = "gemini_sse"            # Direct Gemini Streaming TTS (24 kHz PCM over SSE, 0 MiB local GPU VRAM!)
+primary_engine = "gemini_tts"       # Direct Google Gemini Voice (gemini-3.8-flash-lite-tts)
+active_tts_engine = "gemini_tts"    # Live engine: gemini_tts
+response_mode = "text"              # Default Skydive instant streaming text ("text" | "voice" — 1-click UI & voice toggle!)
+gemini_tts_model = "gemini-3.8-flash-lite-tts" # Ultra-fast streaming TTS (~420-550 ms TTFA, 0 local VRAM)
+gemini_tts_fallback_model = "gemini-3.8-flash-tts"
+gemini_voice_name = "Sulafat"       # Warm natural studio voice (presets: Sulafat, Fola, Kore, Despina, Vindemiatrix, Aoede)
+gemini_voice_style = "warm, calm, natural conversational partner"
+fallback_sv_engine = "gemini_tts"
+fallback_en_engine = "gemini_tts"
+first_chunk_words = 7               # Crisp natural first clause for instant streaming speech!
+trim_leading_silence_db = -42.0
+pre_synthesized_fillers = false
+num_steps = 12
+cloud_num_steps = 12
+guidance_scale = 2.0
+speed = 1.00
+pause_ms = 140
+crossfade_ms = 24
+edge_silence_ms = 40
+target_lufs = -17.0                 # Broadcast loudness target (ITU-R BS.1770 K-weighted LUFS)
+true_peak_ceiling_db = -1.0         # Brickwall True-Peak limiter ceiling (0 clipping)
+active_ref = "Sulafat"
+
+[feedback]
+silent_simple_actions = true        # Silent-First: 0 spoken words on WiZ/open-app/volume — only soft earcon!
+earcon_dir = "assets/sounds"        # ack_ok.wav | working.wav | done.wav | error.wav
+max_simple_ack_words = 0            # 0 = pure earcon, 1-2 = ultra-short verbal confirm if enabled
+
+[dictation]
+enabled = true                      # Built-in cjpais/Handy Push-to-Talk dictation mode (0 extra VRAM!)
+hotkey = "Ctrl+Alt+Space"           # Separate from Panic Kill (Pause / Ctrl+Shift+Space)
+mode = "hold"                       # hold | toggle
+restore_clipboard = true            # Save clipboard -> Ctrl+V UTF-16 -> restore previous clipboard after 80ms
+
+[memory]
+redb_path = "data/sol_memory.redb"
+vector_index_path = "data/sol_vectors.usearch"
+snapshot_dir = "data/snapshots"
+snapshot_keep_days = 7              # Daily age+zstd encrypted snapshots (#392, #686)
+nightly_dream_hour = 3              # 03:00 idle consolidation (#421, #656)
+forgetting_curve_half_life_days = 14.0 # Mimirs Ebbinghaus curve (#327)
+
+[navigator]
+uia_timeout_ms = 150                # Zero-wait COM watchdog -> DXGI SoM (#696)
+uia_max_depth = 8                   # Tree pruning (#693)
+mouse_interrupt_enabled = true      # Pause immediately on user mouse move (#387)
+instant_warp_ms = 40                # Spring warp + ripple + cursor restore (#681)
+click_ripple_enabled = true         # Apple-minimalist ripple overlay (#588)
+undo_stack_depth = 20               # Reversible action log (#685)
+default_tv_audio_hint = "NVIDIA High Definition Audio"
+default_headset_audio_hint = "Headphones"
+
+[proactivity]
+enabled = true
+max_unsolicited_per_day = 3         # Hard Anti-Tjat budget (#594)
+quiet_hours_start = "23:00"
+quiet_hours_end = "07:30"
+respect_fullscreen_games = true     # SHQueryUserNotificationState (#587)
+respect_guests = true               # Discretion Guard (#607)
+ignore_demote_threshold = 2         # Ignore twice -> lower priority (#599)
+smhi_lat = 55.4295                  # Ystad, Sweden (SMHI open weather, 0 API keys!)
+smhi_lon = 13.8200
+smhi_poll_mins = 20
+
+[integrations]
+wiz_enabled = true
+wiz_udp_port = 38899
+wiz_breathing_secs = 3.0            # Gentle 3s pulse, never flashing (#593)
+gmail_enabled = false               # Enable via `sol setup` (OAuth2 + IMAP IDLE)
+gmail_never_auto_send = true        # Hard safety lock (#318, #670)
+discord_enabled = false             # Enable via `sol setup` (Official Bot Token)
+chrome_cdp_port = 9222
+searxng_url = "http://127.0.0.1:8888"
+pwa_bind = "0.0.0.0:8080"           # Local LAN + Tailscale PWA (#412, #674)
+pwa_require_pin_qr = true           # One-time token + QR auth (#413)
+
+[ui]
+style = "skydive_minimal"           # Skydive-inspired movable Sol icon + floating streaming text bubble
+target_fps = 120
+frosted_glass = true
+stealth_exclude_from_capture = true # WDA_EXCLUDEFROMCAPTURE (#265)
+dynamic_island_dock = "top_center"
+circadian_warmth = true             # Subtle eye-rest night warmth (#654)

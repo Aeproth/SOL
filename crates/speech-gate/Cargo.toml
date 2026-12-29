@@ -1,0 +1,14 @@
+[package]
+name = "speech-gate"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sol-types.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+rustfft.workspace = true
+parking_lot.workspace = true

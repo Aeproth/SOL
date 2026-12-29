@@ -1,0 +1,54 @@
+# Per-App Hotkey Fast-Path Cache (`hotkeys_cache.toml`, #53, #683)
+# Tier 1 Action Ladder executes these in <1 ms instead of navigating GUI menus!
+
+[windows]
+lock_screen = "Win+L"
+switch_app = "Alt+Tab"
+show_desktop = "Win+D"
+close_window = "Alt+F4"
+screenshot = "Win+Shift+S"
+virtual_desktop_next = "Ctrl+Win+Right"
+virtual_desktop_prev = "Ctrl+Win+Left"
+
+[chrome]
+new_tab = "Ctrl+T"
+close_tab = "Ctrl+W"
+reopen_tab = "Ctrl+Shift+T"
+focus_address = "Ctrl+L"
+find = "Ctrl+F"
+refresh = "Ctrl+R"
+next_tab = "Ctrl+Tab"
+prev_tab = "Ctrl+Shift+Tab"
+
+[vlc]
+play_pause = "Space"
+fullscreen = "F"
+mute = "M"
+volume_up = "Ctrl+Up"
+volume_down = "Ctrl+Down"
+seek_forward = "Right"
+seek_back = "Left"
+
+[intellij]
+run = "Shift+F10"
+debug = "Shift+F9"
+search_everywhere = "Shift+Shift"
+reformat = "Ctrl+Alt+L"
+find_in_files = "Ctrl+Shift+F"
+
+[dbeaver]
+execute_sql = "Ctrl+Enter"
+execute_script = "Alt+X"
+new_sql_editor = "Ctrl+]"
+format_sql = "Ctrl+Shift+F"
+
+[vscode]
+command_palette = "Ctrl+Shift+P"
+quick_open = "Ctrl+P"
+toggle_terminal = "Ctrl+`"
+save = "Ctrl+S"
+
+[discord]
+quick_switcher = "Ctrl+K"
+toggle_mute = "Ctrl+Shift+M"
+toggle_deafen = "Ctrl+Shift+D"

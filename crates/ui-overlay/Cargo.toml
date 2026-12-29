@@ -1,0 +1,18 @@
+[package]
+name = "ui-overlay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sol-types.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+eframe.workspace = true
+egui.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true

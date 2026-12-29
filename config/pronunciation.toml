@@ -1,0 +1,34 @@
+# SOL-OS v3.5 — Hot-Reloaded Pronunciation Dictionary (`config/pronunciation.toml`)
+# Automatically reloaded in RAM (<5 ms) on `learn_pronunciation` / `learn_word_from_mic`.
+# Note: Discord, Chrome, Spotify, and GitHub are left natural because OmniVoice pronounces them
+# natively in Swedish with lower WER; override any word live via voice at any time!
+
+[[entries]]
+word = "Notepad"
+spoken = "Noot-päd"
+lang = "sv"
+
+[[entries]]
+word = "Windows"
+spoken = "uindovs"
+lang = "sv"
+
+[[entries]]
+word = "Terminal"
+spoken = "terminal"
+lang = "sv"
+
+[[entries]]
+word = "VS Code"
+spoken = "ve-ess kåd"
+lang = "sv"
+
+[[entries]]
+word = "Playwright"
+spoken = "plej-rajt"
+lang = "sv"
+
+[[entries]]
+word = "PowerShell"
+spoken = "pauer-sjell"
+lang = "sv"
