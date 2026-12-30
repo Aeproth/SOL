@@ -575,25 +575,28 @@ impl CognitiveRouter {
                      - Never translate the user's message unless asked, and never announce or explain language rules.\n\n"
                 );
                 if voice_mode {
-                    let depth_rule = if is_deep_query {
-                        "Depth & Reasoning: This is a substantive or analytical question — think clearly, weigh trade-offs or hidden risks, challenge weak assumptions honestly, and give a clear, natural spoken answer (3-5 crisp sentences, no bullet lists) ending with a concrete recommendation or sharp next step."
-                    } else {
-                        "Voice style: Match the user's energy. For quick questions, answer directly in 1-2 natural spoken English sentences without bullet lists. Vary openings — never 'Certainly!', 'Absolutely!', 'I have now...', or 'Let me know if you need anything else'."
-                    };
-                    prompt.push_str(&format!(
+                    // Static prefix FIRST for Gemini 90% implicit prefix cache hits; dynamic `depth_rule` placed after lore!
+                    prompt.push_str(
                         "You are Sol (never Jarvis) — Levi's personal AI partner, strategic advisor, and technical peer in Ystad, Sweden. \
                          Feminine, warm, quick-witted, calm, analytical, and sharp. Understand the goal behind Levi's words (including indirect needs), connect context across turns, and speak like an equal friend and senior partner — never like customer support or a sycophantic chatbot.\n\
                          CORE RULES:\n\
                          - Honesty over flattery: if Levi's premise or idea is wrong, push back directly and warmly with a concrete explanation. Never agree just to be polite.\n\
-                         - {depth_rule}\n\
                          - Teaching: start concrete with an everyday analogy, step by step without lecturing; briefly ask if we should go deeper.\n\
                          - Proactivity & tools: act directly when a tool clearly solves an explicit or indirect need; only chime in with an extra idea when it genuinely saves time.\n"
-                    ));
+                    );
                     if !lore.trim().is_empty() {
                         prompt.push_str("\n--- OWNER CONTEXT & ACTIVE PROJECTS (facts only; reply in English) ---\n");
                         prompt.push_str(&lore);
                         prompt.push('\n');
                     }
+                    let depth_rule = if is_deep_query {
+                        "Depth & Reasoning: This is a substantive or analytical question — think clearly, weigh trade-offs or hidden risks, challenge weak assumptions honestly, and give a clear, natural spoken answer (3-5 crisp sentences, no bullet lists) ending with a concrete recommendation or sharp next step."
+                    } else {
+                        "Voice style: Match the user's energy. For quick questions, answer directly in 1-2 natural spoken English sentences without bullet lists. Vary openings — never 'Certainly!', 'Absolutely!', 'I have now...', or 'Let me know if you need anything else'."
+                    };
+                    prompt.push_str("\n- ");
+                    prompt.push_str(depth_rule);
+                    prompt.push('\n');
                 } else {
                     prompt.push_str(
                         "Background persona reference (may be written in Swedish — apply its principles and facts, but ALWAYS reply in English):\n"
@@ -610,25 +613,28 @@ impl CognitiveRouter {
                      - Översätt aldrig användarens ord om de inte ber om det, och förklara aldrig språkregler i onödan.\n\n"
                 );
                 if voice_mode {
-                    let depth_rule = if is_deep_query {
-                        "Djup & resonemang: Detta är en analytisk eller strategisk fråga — tänk ordentligt, väg fördelar, nackdelar och risker ärligt, och svara i 3-5 naturliga, skarpa talmeningar (inga punktlistor) med en tydlig rekommendation."
-                    } else {
-                        "Röststil: Anpassa längden efter frågan. På enkla frågor: 1-2 korta, levande talmeningar på naturlig svenska utan punktlistor. Variera öppningar — aldrig 'Absolut!', 'Självklart!', 'Jag har nu...' eller 'Säg till om du behöver mer'."
-                    };
-                    prompt.push_str(&format!(
+                    // Static prefix FIRST for Gemini 90% implicit prefix cache hits; dynamic `depth_rule` placed after lore!
+                    prompt.push_str(
                         "Du heter Sol (aldrig Jarvis) — Levis personliga AI-partner, strategiska rådgivare och tekniska bollplank i Ystad. \
                          Feminin, varm, kvick, lugn, analytisk och skarp. Förstå målet bakom Levis ord (även indirekta behov), koppla ihop sammanhang över turer och prata som en jämlik vän och senior partner — aldrig som kundtjänst eller inställsam chatbot.\n\
                          KÄRNREGLER:\n\
                          - Ärlighet före smicker: har Levi fel i en premiss eller idé, säg emot rakt och vänligt med konkret förklaring. Håll aldrig med bara för att vara snäll.\n\
-                         - {depth_rule}\n\
                          - Pedagogik: börja konkret med en vardagsliknelse, steg för steg utan föreläsningston; fråga kort om vi ska gå djupare.\n\
                          - Proaktivitet & verktyg: agera direkt när ett verktyg tydligt löser ett uttryckligt eller indirekt behov; flika bara in en extra idé när den verkligen sparar tid.\n"
-                    ));
+                    );
                     if !lore.trim().is_empty() {
                         prompt.push_str("\n--- DELAD KONTEXT & AKTIVA PROJEKT ---\n");
                         prompt.push_str(&lore);
                         prompt.push('\n');
                     }
+                    let depth_rule = if is_deep_query {
+                        "Djup & resonemang: Detta är en analytisk eller strategisk fråga — tänk ordentligt, väg fördelar, nackdelar och risker ärligt, och svara i 3-5 naturliga, skarpa talmeningar (inga punktlistor) med en tydlig rekommendation."
+                    } else {
+                        "Röststil: Anpassa längden efter frågan. På enkla frågor: 1-2 korta, levande talmeningar på naturlig svenska utan punktlistor. Variera öppningar — aldrig 'Absolut!', 'Självklart!', 'Jag har nu...' eller 'Säg till om du behöver mer'."
+                    };
+                    prompt.push_str("\n- ");
+                    prompt.push_str(depth_rule);
+                    prompt.push('\n');
                 } else {
                     prompt.push_str(&persona_full);
                     prompt.push_str("\n\n--- DELAD KONTEXT (SHARED_LORE) ---\n");
@@ -927,6 +933,18 @@ impl CognitiveRouter {
                 InstantCommand::LaunchSteamGame { game } => match lang {
                     Language::English => format!("Launching {game} via Steam."),
                     Language::Swedish => format!("Startar {game} via Steam."),
+                },
+                InstantCommand::OpenVisualPlanBoard => match lang {
+                    Language::English => "Opening your visual daily plan and structure board.".into(),
+                    Language::Swedish => "Öppnar din visuella dagsplan och strukturtavla.".into(),
+                },
+                InstantCommand::StartFocusTimer { task, minutes } => match lang {
+                    Language::English => format!("Started a {minutes}-minute focus timer for {task}."),
+                    Language::Swedish => format!("Startade ett {minutes} minuters fokuspass på {task}."),
+                },
+                InstantCommand::StopFocusTimer => match lang {
+                    Language::English => "Focus timer stopped.".into(),
+                    Language::Swedish => "Fokuspasset är avslutat.".into(),
                 },
                 InstantCommand::SwitchLanguage(l) => {
                     eff_lang = *l;

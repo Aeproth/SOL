@@ -49,6 +49,10 @@ pub enum GameAction {
     KeyTap { key: String },
     LookDelta { dx: i32, dy: i32 },
     Click { button: String, #[serde(default = "default_click_ms")] hold_ms: u64 },
+    /// Clicks an on-screen game menu/HUD button cleanly via 0-VRAM Windows.Media.Ocr (e.g. "PLAY", "PRACTICE")!
+    ClickOcrText { text: String, #[serde(default)] screen: usize },
+    /// Tactical FPS counter-strafe -> crisp burst fire -> release (for Practice/Bot matches)!
+    CounterStrafeFire { opposite_key: String, #[serde(default = "default_burst_ms")] burst_ms: u64 },
     Wait { ms: u64 },
 }
 
@@ -56,18 +60,29 @@ fn default_click_ms() -> u64 {
     60
 }
 
+fn default_burst_ms() -> u64 {
+    120
+}
+
+/// Fast 0-VRAM game HUD/menu reader powered by native `Windows.Media.Ocr`.
+pub fn read_game_hud_ocr(screen: usize) -> Result<String> {
+    let rep = crate::ocr::ocr_screen_zero_vram(screen)?;
+    Ok(rep.format_compact(2400))
+}
+
 pub struct GamePlaybookStore {
     root: PathBuf,
-    io_lock: Mutex<()>,
+    cache: Mutex<Vec<GamePlaybook>>,
 }
 
 impl GamePlaybookStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        let initial = Self::load_all_from_disk(&root);
         Ok(Self {
             root,
-            io_lock: Mutex::new(()),
+            cache: Mutex::new(initial),
         })
     }
 
@@ -83,7 +98,7 @@ impl GamePlaybookStore {
     }
 
     pub fn save_playbook(&self, mut pb: GamePlaybook) -> Result<PathBuf> {
-        let _g = self.io_lock.lock();
+        let mut cache = self.cache.lock();
         pb.slug = Self::slugify(&pb.game);
         pb.updated_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
         if pb.lessons.len() > 25 {
@@ -91,29 +106,40 @@ impl GamePlaybookStore {
             pb.lessons.drain(0..start);
         }
         let path = self.root.join(format!("{}.json", pb.slug));
-        std::fs::write(&path, serde_json::to_string_pretty(&pb)?)?;
+        let json = serde_json::to_string_pretty(&pb)?;
+        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, &json)?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::copy(&tmp, &path)?;
+            let _ = std::fs::remove_file(&tmp);
+        }
+        cache.retain(|x| x.slug != pb.slug);
+        cache.push(pb);
+        cache.sort_by(|a, b| a.game.cmp(&b.game));
         Ok(path)
     }
 
+    /// O(1) RAM-only playbook lookup — ZERO disk I/O on Tokio hot paths!
     pub fn load_playbook(&self, game: &str) -> Option<GamePlaybook> {
-        let _g = self.io_lock.lock();
-        let slug = Self::slugify(game);
-        let exact = self.root.join(format!("{slug}.json"));
-        if exact.is_file() {
-            return std::fs::read_to_string(&exact)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
-        }
-        // Fuzzy fallback (e.g. "cs2" matches "counter-strike-2.json"); empty query NEVER matches!
         let q = game.trim().to_lowercase();
         if q.is_empty() {
             return None;
         }
-        self.list_playbooks_unlocked().into_iter().find(|pb| {
-            let low = pb.game.to_lowercase();
-            low.contains(&q)
-                || ((q == "cs2" || q == "cs") && low.contains("counter-strike"))
-        })
+        let slug = Self::slugify(game);
+        let cache = self.cache.lock();
+        if let Some(exact) = cache.iter().find(|pb| pb.slug == slug) {
+            return Some(exact.clone());
+        }
+        cache
+            .iter()
+            .find(|pb| {
+                let low = pb.game.to_lowercase();
+                q == low
+                    || (low.len() >= 4 && q.contains(&low))
+                    || (q.len() >= 4 && low.contains(&q))
+                    || ((q == "cs2" || q == "cs") && low.contains("counter-strike"))
+            })
+            .cloned()
     }
 
     pub fn append_lesson(&self, game: &str, lesson: &str) -> Result<GamePlaybook> {
@@ -136,13 +162,12 @@ impl GamePlaybookStore {
     }
 
     pub fn list_playbooks(&self) -> Vec<GamePlaybook> {
-        let _g = self.io_lock.lock();
-        self.list_playbooks_unlocked()
+        self.cache.lock().clone()
     }
 
-    fn list_playbooks_unlocked(&self) -> Vec<GamePlaybook> {
+    fn load_all_from_disk(root: &std::path::Path) -> Vec<GamePlaybook> {
         let mut out = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&self.root) {
+        if let Ok(rd) = std::fs::read_dir(root) {
             for e in rd.flatten() {
                 if e.path().extension().is_some_and(|x| x == "json")
                     && let Ok(txt) = std::fs::read_to_string(e.path())
@@ -418,6 +443,60 @@ pub fn execute_game_actions(actions: &[GameAction], cancel: &AtomicBool) -> Resu
                 }
                 executed.push(format!("click({},{dur}ms)", if right { "right" } else { "left" }));
             }
+            GameAction::ClickOcrText { text, screen } => {
+                let msg = crate::ocr::click_ocr_text(text, *screen, false)?;
+                executed.push(msg);
+            }
+            GameAction::CounterStrafeFire { opposite_key, burst_ms } => {
+                let (vk, ext) = key_name_to_vk(opposite_key)
+                    .with_context(|| format!("Okänd counter-strafe-tangent '{opposite_key}'"))?;
+                let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+                // Brief 55 ms counter-strafe tap kills horizontal velocity for accurate FPS shot!
+                send_scancode_raw(scan, ext, true);
+                std::thread::sleep(Duration::from_millis(55));
+                send_scancode_raw(scan, ext, false);
+                if physical_abort_requested(cancel) {
+                    return Ok("Game Pilot pausad före skott.".into());
+                }
+                let dur = (*burst_ms).clamp(30, 350);
+                HELD_MOUSE_MASK.fetch_or(1, Ordering::AcqRel);
+                unsafe {
+                    let down = [INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dwFlags: MOUSEEVENTF_LEFTDOWN,
+                                dwExtraInfo: SOL_INPUT_MARKER,
+                                ..Default::default()
+                            },
+                        },
+                    }];
+                    SendInput(&down, std::mem::size_of::<INPUT>() as i32);
+                }
+                let deadline = Instant::now() + Duration::from_millis(dur);
+                while Instant::now() < deadline {
+                    if physical_abort_requested(cancel) {
+                        release_all_game_keys();
+                        return Ok("Game Pilot pausad under counter-strafe burst.".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                unsafe {
+                    let up = [INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dwFlags: MOUSEEVENTF_LEFTUP,
+                                dwExtraInfo: SOL_INPUT_MARKER,
+                                ..Default::default()
+                            },
+                        },
+                    }];
+                    SendInput(&up, std::mem::size_of::<INPUT>() as i32);
+                }
+                HELD_MOUSE_MASK.fetch_and(!1, Ordering::AcqRel);
+                executed.push(format!("counter_strafe({opposite_key})+burst({dur}ms)"));
+            }
             GameAction::Wait { ms } => {
                 let capped = (*ms).min(2500);
                 let deadline = Instant::now() + Duration::from_millis(capped);
@@ -453,9 +532,12 @@ mod tests {
             updated_at: String::new(),
         };
         store.save_playbook(pb).unwrap();
-        // Empty game query MUST NEVER match an unrelated playbook!
+        // Empty or tiny window titles MUST NEVER false-match, while full D3D game window titles DO match!
         assert!(store.load_playbook("").is_none());
         assert!(store.load_playbook("   ").is_none());
+        assert!(store.load_playbook("2").is_none());
+        assert!(store.load_playbook("C").is_none());
+        assert!(store.load_playbook("Counter-Strike 2 - Direct3D 11").is_some());
         let loaded = store.load_playbook("cs2").unwrap();
         assert_eq!(loaded.steam_appid.as_deref(), Some("730"));
         let updated = store.append_lesson("cs2", "Don't sprint while peeking mid").unwrap();

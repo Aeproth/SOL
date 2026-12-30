@@ -8,12 +8,13 @@ pub use tui::*;
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowDisplayAffinity, SetWindowPos,
-    SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE,
+    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SM_CXSCREEN,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WDA_EXCLUDEFROMCAPTURE,
 };
 
 /// Stealth Screen-Share Guard (`WDA_EXCLUDEFROMCAPTURE`, #265):
@@ -134,4 +135,28 @@ pub fn move_window_px(hwnd: isize, x: i32, y: i32) {
 pub fn primary_screen_width_px() -> i32 {
     let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     if w > 640 { w } else { 1920 }
+}
+
+/// Brings our own `sol ui` window cleanly to the Windows foreground (so `Alt+Space` immediately lets Levi type!).
+pub fn force_foreground_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
 }

@@ -1,16 +1,20 @@
 pub mod action_ladder;
+pub mod clipboard_ring;
 pub mod display;
 pub mod file_index;
 pub mod game_pilot;
+pub mod ocr;
 pub mod shortcuts;
 pub mod skydive_net;
 pub mod uia_sta;
 pub mod undo;
 
 pub use action_ladder::*;
+pub use clipboard_ring::*;
 pub use display::*;
 pub use file_index::*;
 pub use game_pilot::*;
+pub use ocr::*;
 pub use shortcuts::*;
 pub use skydive_net::*;
 pub use uia_sta::*;

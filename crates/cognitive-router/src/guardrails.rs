@@ -14,6 +14,7 @@ pub fn redact_secrets_for_cloud(input: &str) -> String {
         (r"\b(?:19|20)?\d{6}[-+]?\d{4}\b", "[REDACTED_PERSONNUMMER]"), // 10- and 12-digit Swedish personnummer
         (r"\b(?:\d{4}[-\s]?){3}\d{4}\b", "[REDACTED_CARD]"),
         (r"(?i)\b(otp|engångskod|verifieringskod|pin-?kod|bankid-?kod)\s*(?:är|:|=)?\s*\d{4,8}\b", "$1 [REDACTED_OTP]"),
+        (r"(?i)([?#&]pin=)\d{4,16}\b", "${1}[REDACTED_PIN]"),
         (r"(?i)(password|lösenord|token|secret|api_key)\s*[:=]\s*\S+", "$1=[REDACTED]"),
     ];
     let mut out = input.to_string();
@@ -152,14 +153,16 @@ mod tests {
 
     #[test]
     fn cloud_redactor_masks_swedish_pii_otp_cards_and_keys() {
-        let s = "Nyckel AIzaSyA123456789012345678901234567890, pat github_pat_11AAAAAA0123456789abcdef_XYZ, kort 4532-1234-5678-9012, engångskod 847291, personnummer 19900101-1234 och Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456";
+        let s = "Nyckel AIzaSyA123456789012345678901234567890, pat github_pat_11AAAAAA0123456789abcdef_XYZ, kort 4532-1234-5678-9012, engångskod 847291, personnummer 19900101-1234, url http://127.0.0.1:8080/plan#pin=123456 och Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456";
         let red = redact_secrets_for_cloud(s);
         assert!(!red.contains("AIzaSy"));
         assert!(!red.contains("github_pat_"));
         assert!(!red.contains("4532-1234"));
         assert!(!red.contains("847291"));
         assert!(!red.contains("19900101-1234"));
+        assert!(!red.contains("123456"));
         assert!(!red.contains("eyJhbGci"));
+        assert!(red.contains("#pin=[REDACTED_PIN]"));
         assert!(red.contains("[REDACTED_GEMINI_KEY]"));
         assert!(red.contains("[REDACTED_GITHUB_TOKEN]"));
         assert!(red.contains("[REDACTED_CARD]"));

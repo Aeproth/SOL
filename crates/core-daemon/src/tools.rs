@@ -142,6 +142,12 @@ pub struct SolAgentRuntime {
     pub duplex: Arc<crate::tasks::DuplexBridge>,
     pub shortcuts: Arc<os_navigator::ShortcutTrainer>,
     pub playbooks: Arc<os_navigator::GamePlaybookStore>,
+    pub skills: Arc<memory_graph::ProceduralSkillStore>,
+    pub planner: Arc<memory_graph::VisualPlanStore>,
+    pub clipboard_ring: Arc<os_navigator::ClipboardRing>,
+    pub dayflow: Arc<os_navigator::DayflowTracker>,
+    pub board_exchange_codes: Mutex<std::collections::HashMap<String, Instant>>,
+    pub focus_input_seq: AtomicU64,
     pub ptt_enabled: AtomicBool,
     pub ptt_active: AtomicBool,
     /// Latest Duplex user utterance `(text, expect_interrupt)` for CaMeL gating without wiping typed barge-in!
@@ -204,6 +210,16 @@ impl SolAgentRuntime {
             os_navigator::GamePlaybookStore::open(root.join("data/playbooks"))
                 .unwrap_or_else(|_| os_navigator::GamePlaybookStore::open(std::env::temp_dir().join("sol_playbooks")).unwrap()),
         );
+        let skills = Arc::new(
+            memory_graph::ProceduralSkillStore::open(root.join("data/learned_skills.json"))
+                .unwrap_or_else(|_| memory_graph::ProceduralSkillStore::open(std::env::temp_dir().join("sol_skills.json")).unwrap()),
+        );
+        let planner = Arc::new(
+            memory_graph::VisualPlanStore::open(root.join("data/plans.json"))
+                .unwrap_or_else(|_| memory_graph::VisualPlanStore::open(std::env::temp_dir().join("sol_plans.json")).unwrap()),
+        );
+        let clipboard_ring = Arc::new(os_navigator::ClipboardRing::new(10));
+        let dayflow = Arc::new(os_navigator::DayflowTracker::new());
         let ptt_init = cfg.speech_gate.ptt_enabled;
         Self {
             root,
@@ -233,6 +249,12 @@ impl SolAgentRuntime {
             duplex,
             shortcuts,
             playbooks,
+            skills,
+            planner,
+            clipboard_ring,
+            dayflow,
+            board_exchange_codes: Mutex::new(std::collections::HashMap::new()),
+            focus_input_seq: AtomicU64::new(0),
             ptt_enabled: AtomicBool::new(ptt_init),
             ptt_active: AtomicBool::new(false),
             duplex_last_user_text: RwLock::new((String::new(), false)),
@@ -240,6 +262,30 @@ impl SolAgentRuntime {
             duplex_tainted: AtomicBool::new(false),
             desktop_input_lane: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Issues a single-use 30-second bootstrap code for `/plan#code=...` so the real session PIN
+    /// NEVER appears in Chrome's process command line or History database!
+    pub fn issue_board_exchange_code(&self) -> String {
+        let code = uuid::Uuid::new_v4().simple().to_string();
+        let mut g = self.board_exchange_codes.lock();
+        g.retain(|_, ts| ts.elapsed() < Duration::from_secs(30));
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.insert(code.clone(), Instant::now());
+        code
+    }
+
+    /// Redeems and immediately invalidates a 30-second one-time board bootstrap code.
+    pub fn redeem_board_exchange_code(&self, code: &str) -> bool {
+        let clean = code.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut g = self.board_exchange_codes.lock();
+        g.retain(|_, ts| ts.elapsed() < Duration::from_secs(30));
+        g.remove(clean).is_some()
     }
 
     /// Publishes live Linger tasks, meeting recording, proactive notices & Duplex state to `sol ui` and PWA.
@@ -261,6 +307,8 @@ impl SolAgentRuntime {
             obj.insert("ptt_active".into(), serde_json::json!(self.ptt_active.load(Ordering::Acquire)));
             obj.insert("recording_shortcut".into(), serde_json::json!(self.shortcuts.is_recording()));
             obj.insert("shortcut_count".into(), serde_json::json!(self.shortcuts.shortcut_count()));
+            obj.insert("focus_input_seq".into(), serde_json::json!(self.focus_input_seq.load(Ordering::Acquire)));
+            obj.insert("plan".into(), self.planner.public_ui_meta_json());
             if let Some(alert) = proactive_alert {
                 obj.insert("proactive_alert".into(), serde_json::json!(alert));
             }
@@ -891,6 +939,10 @@ impl SolAgentRuntime {
             "discord", "ring ", "ringa", "samtal", "voice call", "call ",
             "steam", "spel", "starta ", "counter-strike", "counter strike", "cs2", "cs ", "spela ",
             "antigravity", "claude", "cloude", "snabbkommando", "shortcut", "träna", "spela in",
+            "planera", "dagsplan", "struktur", "flöde", "kanban", "tidslinje", "fokuspass",
+            "pomodoro", "briefing", "morgon", "dayflow", "aktivitet", "ocr", "hud",
+            "urklipp", "kopierade", "kopierat", "clipboard", "lärt dig", "lärdom",
+            "voyager", "reflexion", "summera", "nya mail", "olästa mail",
         ];
         cues.iter().any(|c| low.contains(c))
     }
@@ -968,13 +1020,19 @@ impl SolAgentRuntime {
                         .map(|(i, c)| {
                             let mark_id = i + 1;
                             if c.width > 0 && c.height > 0 {
-                                som_marks.push((mark_id, c.x, c.y, c.width, c.height));
+                                som_marks.push((
+                                    mark_id,
+                                    c.x - c.width / 2,
+                                    c.y - c.height / 2,
+                                    c.width,
+                                    c.height,
+                                ));
                                 format!(
                                     "[#{mark_id}] {} [{}] @({},{})",
                                     c.name,
                                     c.control_type,
-                                    c.x + c.width / 2,
-                                    c.y + c.height / 2
+                                    c.x,
+                                    c.y
                                 )
                             } else {
                                 format!("[#{mark_id}] {} [{}]", c.name, c.control_type)
@@ -997,20 +1055,35 @@ impl SolAgentRuntime {
 
         let mut jpeg_b64: Option<String> = None;
         let mut cap_note = String::new();
+        let mut ocr_note = String::new();
         if has_pw_field {
-            cap_note = " | [PRIVACY] Lösenordsfält upptäckt — skärmdump blockerad (endast UIA-text).".into();
-        } else if include_vision_vlm {
-            if let Ok((jpeg, w, h, cap_ms, mon_lbl)) =
-                os_navigator::capture_monitor_jpeg_with_marks(screen, 768, &som_marks)
+            cap_note = " | [PRIVACY] Lösenordsfält upptäckt — skärmdump & OCR blockerad (endast UIA-text).".into();
+        } else {
+            // Auto 0-VRAM Windows.Media.Ocr fallback ONLY when UIA succeeded cleanly (no password field, no watchdog timeout)
+            // and returned <= 2 controls (e.g. 3D games / PDFs / canvas apps) — never re-scans a timed-out UIA window!
+            if !fell_back
+                && uia_ctrl_count <= 2
+                && let Ok(Ok(ocr_rep)) = tokio::task::spawn_blocking(move || {
+                    os_navigator::ocr_screen_zero_vram_checked(screen, true)
+                })
+                .await
+                && !ocr_rep.lines.is_empty()
             {
-                cap_note = format!(
-                    " | Skärmbild {mon_lbl} ({w}x{h} JPEG + {} SoM-markeringar, {cap_ms:.0} ms)",
-                    som_marks.len()
-                );
-                jpeg_b64 = Some(B64.encode(&jpeg));
+                ocr_note = format!(" | {}", ocr_rep.format_compact(950).replace('\n', " / "));
             }
-        } else if fell_back || uia_ctrl_count < 4 {
-            cap_note = " | (endast UIA-text)".into();
+            if include_vision_vlm {
+                if let Ok((jpeg, w, h, cap_ms, mon_lbl)) =
+                    os_navigator::capture_monitor_jpeg_with_marks(screen, 768, &som_marks)
+                {
+                    cap_note = format!(
+                        " | Skärmbild {mon_lbl} ({w}x{h} JPEG + {} SoM-markeringar, {cap_ms:.0} ms)",
+                        som_marks.len()
+                    );
+                    jpeg_b64 = Some(B64.encode(&jpeg));
+                }
+            } else if !ocr_note.is_empty() {
+                cap_note = " | (UIA + 0-VRAM OCR)".into();
+            }
         }
 
         let state_id = self.next_ui_state_id.fetch_add(1, Ordering::AcqRel);
@@ -1023,7 +1096,7 @@ impl SolAgentRuntime {
 
         Ok((
             format!(
-                "[noca_state_id=#{state_id}] Skärmar ({}): [{}] | {uia_summary} | Öppna fönster: [{}]{cap_note}",
+                "[noca_state_id=#{state_id}] Skärmar ({}): [{}] | {uia_summary}{ocr_note} | Öppna fönster: [{}]{cap_note}",
                 mon_summary.len(),
                 mon_summary.join(" ; "),
                 win_titles.join(" ; ")
@@ -2033,13 +2106,14 @@ impl SolAgentRuntime {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["research_and_learn", "list_playbooks", "play_steps", "append_lesson", "stop"] },
+                            "action": { "type": "string", "enum": ["research_and_learn", "list_playbooks", "read_hud", "play_steps", "append_lesson", "stop"] },
                             "game": { "type": "string" },
                             "lesson": { "type": "string" },
+                            "screen": { "type": "integer", "description": "0=active monitor, 1=primary, 2=secondary" },
                             "steps": {
                                 "type": "array",
                                 "items": { "type": "object" },
-                                "description": "DirectInput actions: {action:'move_key',key:'w',hold_ms:500}, {action:'look_delta',dx:120,dy:0}, {action:'click',button:'left',hold_ms:80}, {action:'key_tap',key:'b'}, {action:'wait',ms:200}"
+                                "description": "DirectInput actions: {action:'move_key',key:'w',hold_ms:500}, {action:'look_delta',dx:120,dy:0}, {action:'click',button:'left',hold_ms:80}, {action:'click_ocr_text',text:'PLAY',screen:0}, {action:'counter_strafe_fire',opposite_key:'a',burst_ms:120}, {action:'key_tap',key:'b'}, {action:'wait',ms:200}"
                             }
                         },
                         "required": ["action"]
@@ -2047,8 +2121,118 @@ impl SolAgentRuntime {
                 }
             }
         ]);
-        if let (Some(a), Some(b)) = (all.as_array_mut(), extra.as_array()) {
+        let v5_tools = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "visual_planner",
+                    "description": "Visual Daily Plan, Project Structure Flowchart/Tree, Mail Digest Cards & Focus Timer displayed live inside Sol UI AND on the interactive Visual Plan Board (`http://127.0.0.1:8080/plan`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["get", "set_daily_plan", "add_block", "toggle_block", "set_structure", "toggle_node", "set_mail_digest", "start_focus", "stop_focus", "open_board"] },
+                            "headline": { "type": "string" },
+                            "goal": { "type": "string" },
+                            "open_board": { "type": "boolean", "description": "Set true to pop open the visual board in Chrome right away!" },
+                            "blocks": {
+                                "type": "array",
+                                "items": { "type": "object" },
+                                "description": "Time blocks: {id, start_hhmm, end_hhmm, title, category:'focus'|'mail'|'meeting'|'break'|'game'|'personal', priority:'P1'|'P2'|'P3', status:'todo'|'doing'|'done', notes}"
+                            },
+                            "structure_title": { "type": "string" },
+                            "nodes": {
+                                "type": "array",
+                                "items": { "type": "object" },
+                                "description": "Structure tree/flowchart nodes: {id, parent_id, label, detail, status:'todo'|'doing'|'done', phase}"
+                            },
+                            "mail_items": {
+                                "type": "array",
+                                "items": { "type": "object" },
+                                "description": "Summarized mail cards: {id, from, subject, summary, urgency:'urgent'|'reply'|'info', suggested_action}"
+                            },
+                            "id": { "type": "string" },
+                            "status": { "type": "string" },
+                            "title": { "type": "string" },
+                            "start_hhmm": { "type": "string" },
+                            "end_hhmm": { "type": "string" },
+                            "category": { "type": "string" },
+                            "priority": { "type": "string" },
+                            "task": { "type": "string" },
+                            "minutes": { "type": "integer" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "morning_briefing",
+                    "description": "Gathers new/unread Gmail emails, today's Google Calendar events, Linger proactive deadlines, and local Dayflow app-time stats so Sol can summarize new mail and build a visual daily plan.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["full", "mail_digest", "activity_report"] },
+                            "query": { "type": "string", "description": "Optional Gmail filter (default: is:unread OR newest inbox)" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "screen_ocr",
+                    "description": "Zero-VRAM native Windows.Media.Ocr (~45 ms): reads exact text and word coordinates inside 3D games, PDFs, or canvas apps where UIA is blind, OR clicks any visible on-screen text label directly.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["read", "click_text"] },
+                            "text": { "type": "string", "description": "Text label to click when action='click_text'" },
+                            "screen": { "type": "integer", "description": "0=active monitor, 1=primary, 2=secondary" },
+                            "double_click": { "type": "boolean" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "clipboard_context",
+                    "description": "Reads Levi's privacy-filtered RAM-only clipboard ring ('sammanfatta det jag kopierade', 'översätt urklippet', 'förklara felet jag kopierade'). Passwords & API keys are never captured.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["latest", "history"] },
+                            "limit": { "type": "integer" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "skill_memory",
+                    "description": "Voyager + Reflexion self-learning procedural memory: list what Sol has automatically learned, teach Sol a new workflow skill, or forget an outdated skill/lesson.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "teach", "forget"] },
+                            "name": { "type": "string" },
+                            "app_context": { "type": "string" },
+                            "steps": { "type": "array", "items": { "type": "string" } },
+                            "notes": { "type": "string" }
+                        },
+                        "required": ["action"]
+                    }
+                }
+            }
+        ]);
+        if let (Some(a), Some(b), Some(c)) = (all.as_array_mut(), extra.as_array(), v5_tools.as_array()) {
             a.extend(b.iter().cloned());
+            a.extend(c.iter().cloned());
         }
         all
     }
@@ -2221,11 +2405,40 @@ impl SolAgentRuntime {
         {
             add("meeting_recorder");
         }
-        if ["skill", "färdighet"]
+        if ["skill", "färdighet", "lärt dig", "lärdom", "learned", "reflexion", "voyager"]
             .iter()
             .any(|k| low.contains(k))
         {
             add("load_skill");
+            add("skill_memory");
+        }
+        if ["planera", "dagsplan", "struktur", "flöde", "kanban", "tidslinje", "plan ", "schedule", "roadmap", "fokuspass", "pomodoro", "briefing", "morgon", "dayflow", "aktivitet", "hur har min dag"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("visual_planner");
+            add("morning_briefing");
+        }
+        if ["summera", "nya mail", "olästa mail", "unread", "mail-briefing", "summarize email", "new emails"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("morning_briefing");
+            add("gmail_control");
+            add("visual_planner");
+        }
+        if ["ocr", "text på skärmen", "läs texten", "klicka på text", "hud", "spelet", "screen text"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("screen_ocr");
+            add("inspect_screen");
+        }
+        if ["urklipp", "kopierade", "kopierat", "clipboard", "copied"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            add("clipboard_context");
         }
 
         if names.is_empty() {
@@ -2262,6 +2475,10 @@ impl SolAgentRuntime {
                 | "calendar_control"
                 | "coding_apps"
                 | "game_pilot"
+                | "morning_briefing"
+                | "screen_ocr"
+                | "clipboard_context"
+                | "visual_planner"
         )
     }
 
@@ -2533,6 +2750,9 @@ impl SolAgentRuntime {
             }
             "game_pilot" => {
                 let act = args["action"].as_str().unwrap_or("list_playbooks").trim().to_ascii_lowercase();
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
                 let has_game_ctx = [
                     "counter-strike", "counter strike", "cs2", "playbook", "game pilot",
                     "spelet", "the game", "rivals", "siege", "battlefield",
@@ -2541,6 +2761,7 @@ impl SolAgentRuntime {
                 .any(|k| low.contains(k));
                 match act.as_str() {
                     "list_playbooks" | "stop" => false,
+                    "read_hud" => !(has_game_ctx || has_word("hud") || has_word("ocr")),
                     "play_steps" => {
                         // DirectInput OS key/mouse injection requires EXPLICIT play/control verb + game noun!
                         let has_play_verb = [
@@ -2559,6 +2780,190 @@ impl SolAgentRuntime {
                         .any(|k| low.contains(k));
                         !(has_game_ctx && has_learn_verb)
                     }
+                }
+            }
+            "visual_planner" => {
+                let act = args["action"].as_str().unwrap_or("get").trim().to_ascii_lowercase();
+                let opens_board = args["open_board"].as_bool() == Some(true) || act == "open_board";
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
+                // Planner-specific nouns/phrases (NO bare "plan" so "the company's plan to open a store" NEVER bypasses!)
+                let has_plan_noun = has_word("dagsplan")
+                    || has_word("planera")
+                    || has_word("tidslinje")
+                    || has_word("kanban")
+                    || has_word("fokuspass")
+                    || has_word("pomodoro")
+                    || has_word("strukturplan")
+                    || has_word("projektstruktur")
+                    || has_word("arbetsstruktur")
+                    || has_word("strukturdiagram")
+                    || low.contains("min struktur")
+                    || has_word("plantavla")
+                    || has_word("dagsschema")
+                    || low.contains("min plan")
+                    || low.contains("my plan")
+                    || low.contains("min dag")
+                    || low.contains("my day")
+                    || low.contains("daily plan")
+                    || low.contains("visual plan")
+                    || low.contains("plan my")
+                    || low.contains("plan today")
+                    || low.contains("focus timer")
+                    || low.contains("structure plan");
+                let has_plan_verb = has_word("planera")
+                    || has_word("skapa")
+                    || has_word("rita")
+                    || has_word("öppna")
+                    || has_word("uppdatera")
+                    || has_word("bocka")
+                    || has_word("starta")
+                    || has_word("stoppa")
+                    || has_word("strukturera")
+                    || low.contains("lägg till")
+                    || low.contains("visa min plan")
+                    || low.contains("visa dagsplan")
+                    || low.contains("show my plan")
+                    || low.contains("show the plan")
+                    || low.contains("plan my")
+                    || low.contains("plan today")
+                    || has_word("create")
+                    || has_word("draw")
+                    || has_word("open")
+                    || has_word("add")
+                    || has_word("update")
+                    || has_word("toggle")
+                    || has_word("start")
+                    || has_word("stop")
+                    || has_word("structure");
+                if act == "get" && !opens_board {
+                    !has_plan_noun
+                } else if act == "set_mail_digest" && !opens_board {
+                    let has_mail_noun = has_word("gmail")
+                        || has_word("mail")
+                        || has_word("mejl")
+                        || has_word("email")
+                        || has_word("emails")
+                        || has_word("inkorg")
+                        || has_word("inbox");
+                    let has_sum_verb = has_word("summera")
+                        || has_word("sammanfatta")
+                        || has_word("summarize")
+                        || has_word("digest")
+                        || has_word("översikt")
+                        || has_word("overview");
+                    let has_briefing = low.contains("morning briefing")
+                        || low.contains("morgonbriefing")
+                        || low.contains("daily briefing")
+                        || has_word("briefing");
+                    !((has_mail_noun && has_sum_verb) || has_briefing || (has_plan_noun && has_plan_verb))
+                } else {
+                    !(has_plan_noun && has_plan_verb)
+                }
+            }
+            "morning_briefing" => {
+                let act = args["action"].as_str().unwrap_or("full").trim().to_ascii_lowercase();
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
+                let has_mail_noun = has_word("gmail")
+                    || has_word("mail")
+                    || has_word("mejl")
+                    || has_word("email")
+                    || has_word("emails")
+                    || has_word("inkorg")
+                    || has_word("inbox");
+                let has_cal_or_plan = has_word("kalender")
+                    || has_word("calendar")
+                    || has_word("dagsplan")
+                    || low.contains("min dag")
+                    || low.contains("my day");
+                let has_explicit_briefing = low.contains("morning briefing")
+                    || low.contains("morgonbriefing")
+                    || low.contains("daily briefing")
+                    || low.contains("plan my day")
+                    || low.contains("planera min dag")
+                    || has_word("briefing");
+                if act == "activity_report" {
+                    !(has_word("dayflow")
+                        || low.contains("min aktivitet")
+                        || low.contains("my activity")
+                        || low.contains("hur har min dag")
+                        || low.contains("tid idag")
+                        || low.contains("time spent"))
+                } else if act == "mail_digest" {
+                    !(has_mail_noun || has_explicit_briefing)
+                } else {
+                    // `full` reads BOTH Gmail AND Calendar — require explicit briefing OR BOTH mail & calendar/plan!
+                    !(has_explicit_briefing || (has_mail_noun && has_cal_or_plan))
+                }
+            }
+            "screen_ocr" => {
+                let act = args["action"].as_str().unwrap_or("read").trim().to_ascii_lowercase();
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
+                let has_screen_or_ocr = has_word("ocr")
+                    || has_word("hud")
+                    || has_word("skärm")
+                    || has_word("skärmen")
+                    || has_word("bildskärm")
+                    || has_word("screen");
+                if act == "read" {
+                    !has_screen_or_ocr
+                } else {
+                    // NEVER match bare "press" ("press release") or substring "game"/"screen" ("gameplay"/"screenshot")!
+                    let has_click_verb = has_word("klicka")
+                        || has_word("click")
+                        || low.contains("tryck på")
+                        || low.contains("press the")
+                        || low.contains("press button");
+                    let has_target_ctx = has_screen_or_ocr
+                        || has_word("knapp")
+                        || has_word("button")
+                        || has_word("meny")
+                        || has_word("menu")
+                        || has_word("spelet")
+                        || has_word("game")
+                        || has_word("texten")
+                        || has_word("label");
+                    !(has_click_verb && has_target_ctx)
+                }
+            }
+            "clipboard_context" => {
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
+                !(has_word("urklipp")
+                    || has_word("urklippet")
+                    || has_word("urklippshistorik")
+                    || has_word("kopierade")
+                    || has_word("kopierat")
+                    || has_word("clipboard")
+                    || has_word("copied"))
+            }
+            "skill_memory" => {
+                let act = args["action"].as_str().unwrap_or("list").trim().to_ascii_lowercase();
+                let has_word = |w: &str| {
+                    low.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w)
+                };
+                let has_skill_noun = has_word("skill")
+                    || has_word("skills")
+                    || has_word("lärt")
+                    || has_word("lärdom")
+                    || has_word("lärdomar")
+                    || has_word("rutin")
+                    || has_word("arbetsflöde")
+                    || has_word("learned")
+                    || has_word("workflow")
+                    || has_word("lesson")
+                    || has_word("lessons");
+                // Block ALL mutations (`teach` / `forget`) under external taint (zero persistent memory poisoning!)
+                if act == "list" {
+                    !has_skill_noun
+                } else {
+                    true
                 }
             }
             "web_reach" => {
@@ -2706,6 +3111,11 @@ impl SolAgentRuntime {
                 "coding_apps" => "Sol — Antigravity / Claude...",
                 "shortcut_trainer" => "Sol — Snabbkommando...",
                 "game_pilot" => "Sol — Game Pilot...",
+                "visual_planner" => "Sol — Bygger visuell plan...",
+                "morning_briefing" => "Sol — Hämtar briefing...",
+                "screen_ocr" => "Sol — Läser skärm (0-VRAM OCR)...",
+                "clipboard_context" => "Sol — Läser urklipp...",
+                "skill_memory" => "Sol — Skill-minne...",
                 _ => "Sol — Kör verktyg...",
             };
             self.set_ui_status("working", label, &format!("Kör verktyg: {name}"));
@@ -2873,11 +3283,25 @@ impl SolAgentRuntime {
                                     log.push(r);
                                 }
                                 "click_element" => {
-                                    let r = match self.ladder.lock().uia.invoke_by_name(st) {
-                                        Ok((true, ms)) => format!("clicked '{st}' ({ms:.0}ms)"),
+                                    let sel = st.to_string();
+                                    let r = match tokio::task::spawn_blocking(move || os_navigator::invoke_by_selector_quick(&sel))
+                                        .await
+                                        .unwrap_or_else(|e| Err(anyhow::anyhow!("join:{e}")))
+                                    {
+                                        Ok((true, ms)) => format!("invoked '{st}' ({ms:.0}ms)"),
                                         Ok((false, _)) => format!("missing '{st}'"),
                                         Err(e) => format!("err:{e}"),
                                     };
+                                    log.push(r);
+                                }
+                                "click_ocr" => {
+                                    let scr = step["screen"].as_u64().unwrap_or(0) as usize;
+                                    let q_txt = st.to_string();
+                                    let r = tokio::task::spawn_blocking(move || os_navigator::click_ocr_text(&q_txt, scr, false))
+                                        .await
+                                        .ok()
+                                        .and_then(|res| res.ok())
+                                        .unwrap_or_else(|| format!("ocr_miss '{st}'"));
                                     log.push(r);
                                 }
                                 "type_text" => {
@@ -2937,7 +3361,10 @@ impl SolAgentRuntime {
                         }
                     }
                     "click_element" => {
-                        let res = self.ladder.lock().uia.invoke_by_name(text);
+                        let sel = text.to_string();
+                        let res = tokio::task::spawn_blocking(move || os_navigator::invoke_by_selector_quick(&sel))
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("click_element join error: {e}")));
                         match res {
                             Ok((true, ms)) => Ok(format!("Klickade på UI-element '{text}' via OpenSky-UIA ({ms:.1} ms){noca_tag}")),
                             Ok((false, _)) => Ok(format!("Hittade inget UI-element '{text}' i aktivt fönster{noca_tag}")),
@@ -3897,6 +4324,12 @@ impl SolAgentRuntime {
                                 path.display()
                             ))
                         }
+                        "read_hud" => {
+                            let scr = args["screen"].as_u64().unwrap_or(0) as usize;
+                            tokio::task::spawn_blocking(move || os_navigator::read_game_hud_ocr(scr))
+                                .await
+                                .unwrap_or_else(|e| Err(anyhow::anyhow!("read_hud join error: {e}")))
+                        }
                         "play_steps" => {
                             let steps: Vec<os_navigator::GameAction> = args["steps"]
                                 .as_array()
@@ -3917,6 +4350,282 @@ impl SolAgentRuntime {
                     }
                 }
                 .await
+            }
+            "visual_planner" => {
+                async {
+                    let act = args["action"].as_str().unwrap_or("get").trim().to_ascii_lowercase();
+                    let open_board_flag = args["open_board"].as_bool().unwrap_or(false) || act == "open_board";
+                    let out_msg = match act.as_str() {
+                        "get" => {
+                            let doc = self.planner.get();
+                            let done = doc.blocks.iter().filter(|b| b.status == "done").count();
+                            format!(
+                                "Visuell plan ({}): '{}' | Mål: {} | {}/{} block klara | {} strukturnoder | {} mail-kort.",
+                                doc.date, doc.headline, doc.goal, done, doc.blocks.len(), doc.structure_nodes.len(), doc.mail_digest.len()
+                            )
+                        }
+                        "open_board" => "Öppnade visuella plantavlan i Chrome.".into(),
+                        "set_daily_plan" => {
+                            let hl = args["headline"].as_str().unwrap_or("Dagens plan");
+                            let goal = args["goal"].as_str().unwrap_or("");
+                            let blocks: Vec<memory_graph::PlanTimeBlock> = args["blocks"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| serde_json::from_value::<memory_graph::PlanTimeBlock>(v.clone()).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            anyhow::ensure!(!blocks.is_empty(), "Inga giltiga tidsblock i `blocks`");
+                            let doc = self.planner.set_daily_plan(hl, goal, blocks)?;
+                            format!("Sparade visuell dagsplan '{}' med {} tidsblock (synkad till Sol UI + /plan).", doc.headline, doc.blocks.len())
+                        }
+                        "add_block" => {
+                            let blk = memory_graph::PlanTimeBlock {
+                                id: args["id"].as_str().unwrap_or("").to_string(),
+                                start_hhmm: args["start_hhmm"].as_str().unwrap_or("10:00").to_string(),
+                                end_hhmm: args["end_hhmm"].as_str().unwrap_or("11:00").to_string(),
+                                title: args["title"].as_str().unwrap_or("Ny uppgift").to_string(),
+                                category: args["category"].as_str().unwrap_or("focus").to_string(),
+                                priority: args["priority"].as_str().unwrap_or("P2").to_string(),
+                                status: args["status"].as_str().unwrap_or("todo").to_string(),
+                                notes: args["notes"].as_str().unwrap_or("").to_string(),
+                            };
+                            let doc = self.planner.add_block(blk)?;
+                            format!("Lade till tidsblock (totalt {} block i dagens plan).", doc.blocks.len())
+                        }
+                        "toggle_block" => {
+                            let id = args["id"].as_str().unwrap_or("");
+                            let st = args["status"].as_str();
+                            match self.planner.set_block_status(id, st)? {
+                                Some(_) => format!("Uppdaterade status på block '{id}'."),
+                                None => anyhow::bail!("Hittade inget block med id '{id}'"),
+                            }
+                        }
+                        "set_structure" => {
+                            let st_title = args["structure_title"]
+                                .as_str()
+                                .or_else(|| args["title"].as_str())
+                                .unwrap_or("Projektstruktur");
+                            let nodes: Vec<memory_graph::StructureNode> = args["nodes"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| serde_json::from_value::<memory_graph::StructureNode>(v.clone()).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            anyhow::ensure!(!nodes.is_empty(), "Inga giltiga noder i `nodes`");
+                            let doc = self.planner.set_structure(st_title, nodes)?;
+                            format!("Ritade visuellt strukturdiagram '{}' med {} noder på /plan!", doc.structure_title, doc.structure_nodes.len())
+                        }
+                        "toggle_node" => {
+                            let id = args["id"].as_str().unwrap_or("");
+                            let st = args["status"].as_str();
+                            match self.planner.toggle_node_status(id, st)? {
+                                Some(_) => format!("Uppdaterade strukturnod '{id}'."),
+                                None => anyhow::bail!("Hittade ingen strukturnod '{id}'"),
+                            }
+                        }
+                        "set_mail_digest" => {
+                            let items: Vec<memory_graph::MailDigestItem> = args["mail_items"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| serde_json::from_value::<memory_graph::MailDigestItem>(v.clone()).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let doc = self.planner.set_mail_digest(items)?;
+                            format!("Sparade {} mail-sammanfattningar till visuella plantavlan.", doc.mail_digest.len())
+                        }
+                        "start_focus" => {
+                            let task = args["task"].as_str().or_else(|| args["title"].as_str()).unwrap_or("Djupfokus");
+                            let mins = args["minutes"].as_u64().unwrap_or(25);
+                            let _ = self.planner.start_focus_timer(task, mins)?;
+                            format!("Startade {mins} min fokuspass på '{task}' (visas live i Sol UI & /plan).")
+                        }
+                        "stop_focus" => {
+                            let _ = self.planner.stop_focus_timer()?;
+                            "Stoppade fokusklockan.".into()
+                        }
+                        other => anyhow::bail!("Okänd visual_planner-åtgärd '{other}'"),
+                    };
+                    self.sync_linger_ui_state(None);
+                    if open_board_flag {
+                        let code = self.issue_board_exchange_code();
+                        let port = self
+                            .cfg
+                            .read()
+                            .integrations
+                            .pwa_bind
+                            .rsplit_once(':')
+                            .and_then(|(_, p)| p.parse::<u16>().ok())
+                            .unwrap_or(8080);
+                        // Pass single-use 30s `#code=` (NEVER the raw session PIN!) so Chrome CLI & History DB stay clean!
+                        let url = format!("http://127.0.0.1:{port}/plan#code={code}");
+                        let _ = tokio::task::spawn_blocking(move || os_navigator::open_url_in_chrome(&url)).await;
+                    }
+                    Ok(out_msg)
+                }
+                .await
+            }
+            "morning_briefing" => {
+                async {
+                    let act = args["action"].as_str().unwrap_or("full").trim().to_ascii_lowercase();
+                    let act_summary = self.dayflow.summary_text();
+                    if act == "activity_report" {
+                        return Ok(act_summary);
+                    }
+                    let air_gap = self.cfg.read().general.air_gap_offline
+                        || self.router.config.read().general.air_gap_offline;
+                    let mut sections = Vec::new();
+
+                    // 1. Local deadlines & active plan (always works offline!)
+                    let items = self.proactive.load_items();
+                    let open_items: Vec<String> = items
+                        .into_iter()
+                        .filter(|i| i.status == memory_graph::TrackingStatus::Open)
+                        .take(8)
+                        .map(|i| format!("- {} (deadline: {:?})", i.title, i.due_at))
+                        .collect();
+                    sections.push(format!(
+                        "DEADLINES & UPPGIFTER ({}):\n{}",
+                        open_items.len(),
+                        if open_items.is_empty() { "Inga öppna deadlines.".into() } else { open_items.join("\n") }
+                    ));
+                    sections.push(act_summary);
+
+                    // 2. Gmail + Google Calendar (only when NOT Air-Gap!)
+                    if air_gap {
+                        sections.push("GMAIL & KALENDER: Överhoppade pga Air-Gap Offline.".into());
+                    } else {
+                        let query = args["query"].as_str().unwrap_or("is:unread");
+                        let mail_rec = Box::pin(self.execute_tool_with_ui(
+                            "gmail_control",
+                            &serde_json::json!({ "action": "list", "query": query }),
+                            false,
+                        ))
+                        .await;
+                        sections.push(format!("NYA MAIL:\n{}", mail_rec.result));
+                        if act == "full" {
+                            let cal_rec = Box::pin(self.execute_tool_with_ui(
+                                "calendar_control",
+                                &serde_json::json!({ "action": "today" }),
+                                false,
+                            ))
+                            .await;
+                            sections.push(format!("KALENDER IDAG:\n{}", cal_rec.result));
+                        }
+                    }
+                    let cur_plan = self.planner.get();
+                    sections.push(format!(
+                        "AKTUELL DAGSPLAN: '{}' ({} block, {} strukturnoder)",
+                        cur_plan.headline,
+                        cur_plan.blocks.len(),
+                        cur_plan.structure_nodes.len()
+                    ));
+                    Ok(sections.join("\n\n"))
+                }
+                .await
+            }
+            "screen_ocr" => {
+                async {
+                    let act = args["action"].as_str().unwrap_or("read").trim().to_ascii_lowercase();
+                    let scr = args["screen"].as_u64().unwrap_or(0) as usize;
+                    if act == "click_text" {
+                        let txt = args["text"].as_str().unwrap_or("").trim().to_string();
+                        anyhow::ensure!(!txt.is_empty(), "Ingen text angiven för screen_ocr(click_text)");
+                        let dbl = args["double_click"].as_bool().unwrap_or(false);
+                        let _lane = self.desktop_input_lane.lock().await;
+                        tokio::task::spawn_blocking(move || os_navigator::click_ocr_text(&txt, scr, dbl))
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("screen_ocr join error: {e}")))
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            os_navigator::ocr_screen_zero_vram(scr).map(|r| r.format_compact(2800))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("screen_ocr join error: {e}")))
+                    }
+                }
+                .await
+            }
+            "clipboard_context" => {
+                let act = args["action"].as_str().unwrap_or("latest").trim().to_ascii_lowercase();
+                let ring = self.clipboard_ring.clone();
+                // Serialize clipboard read against Handy dictation / Notepad OAV / Discord paste!
+                let _lane = self.desktop_input_lane.lock().await;
+                if act == "history" {
+                    let lim = args["limit"].as_u64().unwrap_or(5) as usize;
+                    let list = tokio::task::spawn_blocking(move || ring.history(lim))
+                        .await
+                        .unwrap_or_default();
+                    if list.is_empty() {
+                        Ok("Urklippshistoriken är tom (lösenord/nycklar filtreras bort automatiskt).".into())
+                    } else {
+                        let lines: Vec<String> = list
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, e)| format!("[{}] ({} från '{}'): {}", i + 1, e.captured_at, e.source_app, e.text.chars().take(240).collect::<String>()))
+                            .collect();
+                        Ok(format!("Urklipp ({}):\n{}", lines.len(), lines.join("\n")))
+                    }
+                } else {
+                    let latest = tokio::task::spawn_blocking(move || ring.latest())
+                        .await
+                        .ok()
+                        .flatten();
+                    match latest {
+                        Some(e) => Ok(format!("Senaste urklipp ({} från '{}'):\n{}", e.captured_at, e.source_app, e.text)),
+                        None => Ok("Inget icke-känsligt urklipp hittades just nu.".into()),
+                    }
+                }
+            }
+            "skill_memory" => {
+                let act = args["action"].as_str().unwrap_or("list").trim().to_ascii_lowercase();
+                match act.as_str() {
+                    "teach" => {
+                        let nm = args["name"].as_str().unwrap_or("");
+                        let app = args["app_context"].as_str().unwrap_or("desktop");
+                        let notes = args["notes"].as_str().unwrap_or("");
+                        let steps: Vec<String> = args["steps"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        self.skills
+                            .teach_skill(nm, app, steps, notes)
+                            .map(|s| format!("Lärde mig ny procedur-skill '{}' ({} steg) i data/learned_skills.json!", s.name, s.tool_sequence.len()))
+                    }
+                    "forget" => {
+                        let nm = args["name"].as_str().unwrap_or("");
+                        match self.skills.forget(nm) {
+                            Ok(true) => Ok(format!("Glömde skill/lärdom '{nm}'.")),
+                            Ok(false) => Ok(format!("Hittade ingen sparad skill/lärdom som matchar '{nm}'.")),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => {
+                        let (skills, lessons) = self.skills.list_all();
+                        let s_txt: Vec<String> = skills
+                            .iter()
+                            .take(10)
+                            .map(|s| format!("- {} ({}x ok, {:.0}ms): [{}]", s.name, s.success_count, s.avg_ms, s.tool_sequence.join(" -> ")))
+                            .collect();
+                        let l_txt: Vec<String> = lessons
+                            .iter()
+                            .take(6)
+                            .map(|l| format!("- {} ({}x): {}", l.tool_name, l.hits, l.avoid_rule))
+                            .collect();
+                        Ok(format!(
+                            "Inlärda skills ({}):\n{}\nReflexion-lärdomar ({}):\n{}",
+                            skills.len(),
+                            if s_txt.is_empty() { "(inga ännu)".into() } else { s_txt.join("\n") },
+                            lessons.len(),
+                            if l_txt.is_empty() { "(inga ännu)".into() } else { l_txt.join("\n") }
+                        ))
+                    }
+                }
             }
             other => Ok(format!("Okänt verktyg '{other}'")),
         };
@@ -4730,6 +5439,96 @@ impl SolAgentRuntime {
                         active_language: lang.iso_code().to_string(),
                     });
                 }
+                InstantCommand::OpenVisualPlanBoard => {
+                    let rec = self
+                        .execute_tool("visual_planner", &serde_json::json!({ "action": "open_board" }))
+                        .await;
+                    let msg = match lang {
+                        Language::English => "Opened your visual plan & structure board in Chrome.".to_string(),
+                        Language::Swedish => "Öppnade din visuella dagsplan och strukturtavla i Chrome.".to_string(),
+                    };
+                    tools_executed.push(rec);
+                    self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &msg, false, &[]);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: if silent_simple { String::new() } else { msg },
+                        earcon_played: self.play_earcon_if("done", play_audio),
+                        silent_action: silent_simple,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: 0.0,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 0,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
+                InstantCommand::StartFocusTimer { task, minutes } => {
+                    let rec = self
+                        .execute_tool(
+                            "visual_planner",
+                            &serde_json::json!({ "action": "start_focus", "task": task, "minutes": minutes }),
+                        )
+                        .await;
+                    let msg = match lang {
+                        Language::English => format!("Started a {minutes}-minute focus session."),
+                        Language::Swedish => format!("Startade ett {minutes} minuters fokuspass."),
+                    };
+                    tools_executed.push(rec);
+                    self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &msg, false, &[]);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: self.play_earcon_if("ack_ok", play_audio),
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: 0.0,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 0,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
+                InstantCommand::StopFocusTimer => {
+                    let rec = self
+                        .execute_tool("visual_planner", &serde_json::json!({ "action": "stop_focus" }))
+                        .await;
+                    let msg = match lang {
+                        Language::English => "Focus timer stopped.".to_string(),
+                        Language::Swedish => "Fokusklockan stoppad.".to_string(),
+                    };
+                    tools_executed.push(rec);
+                    self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &msg, false, &[]);
+                    return Ok(LiveTurnOutcome {
+                        heard: user_text.to_string(),
+                        reply_spoken: msg,
+                        earcon_played: self.play_earcon_if("done", play_audio),
+                        silent_action: false,
+                        tools_executed,
+                        screen_context_used: false,
+                        voice_state: self.bridge.current_voice_state(),
+                        llm_first_token_ms: 0.1,
+                        llm_total_ms: 0.1,
+                        tts_first_audio_ms: 0.0,
+                        total_turn_ms: t_turn.elapsed().as_secs_f64() * 1000.0,
+                        sentences_spoken: 0,
+                        tool_schemas_sent: 0,
+                        prompt_chars: 0,
+                        model_used: "rust-fast-path-l0".into(),
+                        active_language: lang.iso_code().to_string(),
+                    });
+                }
                 InstantCommand::SwitchResponseMode(mode) => {
                     let _ = self.router.set_response_mode(mode);
                     let earcon = self.play_earcon_if("ack_ok", play_audio);
@@ -5078,6 +5877,31 @@ impl SolAgentRuntime {
             if let Some(mem_note) = self.agent_memory.recall_hidden_note() {
                 user_payload.push_str(&format!("\n\n[AGENT MEMORY SUMMARY — hidden recall note]\n{mem_note}"));
             }
+            // Voyager + Reflexion JIT procedural recall (<0.5 ms), wrapped in Spotlighting as passive reference data.
+            // Note: `data/learned_skills.json` ONLY accepts writes on untainted turns (both `record_turn_learning`
+            // and `skill_memory(teach/forget)` are strictly blocked under taint), so clean recall never self-taints!
+            let learned_ctx = self.skills.recall_context(user_text, &win_ctx.title, 2, 2);
+            if !learned_ctx.is_empty() {
+                let (spotlit_skills, _) = spotlight_untrusted_data("learned_skills", &learned_ctx);
+                user_payload.push_str(&format!("\n\n[LEARNED SKILLS & REFLEXION LESSONS — passive hints only]\n{spotlit_skills}"));
+            }
+            // Auto-inject active Game Playbook ONLY during fullscreen games (zero Chrome/IDE false-match,
+            // O(1) RAM lookup, Spotlit + CaMeL-tainted since playbooks can contain web-researched tactics!)
+            let mut playbook_injected = false;
+            if win_ctx.is_fullscreen_game
+                && !win_ctx.title.trim().is_empty()
+                && let Some(pb) = self.playbooks.load_playbook(&win_ctx.title)
+            {
+                let pb_raw = format!(
+                    "Game: {}\nControls: {}\nTactics: {}",
+                    pb.game,
+                    pb.controls.join(", "),
+                    pb.tactics.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+                );
+                let (spotlit_pb, _) = spotlight_untrusted_data("game_playbook", &pb_raw);
+                user_payload.push_str(&format!("\n\n[ACTIVE GAME PLAYBOOK — passive reference only]\n{spotlit_pb}"));
+                playbook_injected = true;
+            }
             let _interactive_lease = self
                 .router
                 .scheduler
@@ -5094,12 +5918,16 @@ impl SolAgentRuntime {
                     "weather_smhi",
                     "wiz_lights",
                     "inspect_screen",
+                    "screen_ocr",
                     "window_control",
                     "launch_app",
                     "ui_interact",
                     "browser_agent",
                     "web_reach",
                     "read_document",
+                    "clipboard_context",
+                    "visual_planner",
+                    "morning_briefing",
                     "learn_preference",
                     "gpu_diagnostics",
                     "wiki_search",
@@ -5145,7 +5973,7 @@ impl SolAgentRuntime {
             let initial_step_tools = filter_prefetched(&tools_schema, screen_context_used, weather_fetched);
             let tool_schemas_sent = initial_step_tools.as_array().map(|a| a.len()).unwrap_or(0);
             let prompt_chars = agent_sys.len();
-            let mut tainted_by_external_data = screen_context_used;
+            let mut tainted_by_external_data = screen_context_used || playbook_injected;
 
             if use_cloud_agent {
                 // TRUE SSE-STREAMING SKYDIVE + DIRECT GEMINI VOICE LOOP:
@@ -5533,6 +6361,13 @@ impl SolAgentRuntime {
                 let short_note: String = spoken.chars().take(90).collect();
                 let prefix = if matches!(lang, Language::English) { "Last reply" } else { "Senaste svar" };
                 let tool_names_done: Vec<String> = tools_executed.iter().map(|t| t.tool.clone()).collect();
+                self.record_turn_learning(
+                    user_text,
+                    &win_ctx.title,
+                    &tools_executed,
+                    tainted_by_external_data,
+                    t_turn.elapsed().as_secs_f64() * 1000.0,
+                );
                 self.router.memory.push_working_note(format!("{prefix}: {short_note}"));
                 self.router.record_owner_turn_with_tools(user_text, &final_text, tool_breadcrumb.as_deref());
                 self.set_ui_live_bubble("idle", "Sol — Ready", user_text, &spoken, false, &tool_names_done);
@@ -5726,6 +6561,13 @@ impl SolAgentRuntime {
                 let prefix = if matches!(lang, Language::English) { "Last reply" } else { "Senaste svar" };
                 self.router.memory.push_working_note(format!("{prefix}: {short_note}"));
             }
+            self.record_turn_learning(
+                user_text,
+                &win_ctx.title,
+                &tools_executed,
+                tainted_by_external_data,
+                t_turn.elapsed().as_secs_f64() * 1000.0,
+            );
             let (tts_ms, sentences_spoken, maybe_truncated) = if !spoken.is_empty() {
                 self.speak_sentences_over_iceoryx2(&spoken, lang, play_audio).await?
             } else {
@@ -5964,6 +6806,48 @@ impl SolAgentRuntime {
             model_used: metrics.model_used,
             active_language: metrics.language.iso_code().to_string(),
         })
+    }
+
+    /// Voyager + Reflexion continual self-learning (shared by Cloud Brain & Local Ollama):
+    /// - NEVER persists Reflexion lessons OR Voyager trajectories on tainted turns (zero persistent memory poisoning!).
+    /// - Scrubs secrets before persisting any clean-turn failure lesson.
+    fn record_turn_learning(
+        &self,
+        user_text: &str,
+        win_title: &str,
+        tools_executed: &[ToolExecutionRecord],
+        tainted: bool,
+        elapsed_ms: f64,
+    ) {
+        if tainted {
+            return;
+        }
+        let mut had_err_or_block = false;
+        for t in tools_executed {
+            if t.result.starts_with("Verktygsfel") {
+                had_err_or_block = true;
+                let safe_err = redact_secrets_for_cloud(&t.result);
+                let _ = self.skills.record_failure_lesson(win_title, &t.tool, &safe_err);
+            } else if t.result.starts_with("CaMeL-säkerhetsspärr") {
+                had_err_or_block = true;
+            }
+        }
+        if !had_err_or_block && tools_executed.len() >= 2 {
+            let safe_user = redact_secrets_for_cloud(user_text);
+            let sig_steps: Vec<String> = tools_executed
+                .iter()
+                .map(|t| {
+                    if let Some(a) = t.args["action"].as_str() {
+                        format!("{}({a})", t.tool)
+                    } else {
+                        t.tool.clone()
+                    }
+                })
+                .collect();
+            let _ = self
+                .skills
+                .record_successful_trajectory(&safe_user, win_title, &sig_steps, elapsed_ms);
+        }
     }
 
     /// Speaks a short diagnostic error notice over direct Gemini Voice (when Voice mode is active).
@@ -6413,6 +7297,185 @@ mod security_tests {
             "What did Tim write on Discord?",
             "launch_app",
             &serde_json::json!({"app": "powershell"})
+        ));
+        // CaMeL trust boundaries for v5 tools (visual_planner, morning_briefing, screen_ocr, clipboard_context, skill_memory)
+        assert!(SolAgentRuntime::is_external_untrusted_tool("morning_briefing"));
+        assert!(SolAgentRuntime::is_external_untrusted_tool("screen_ocr"));
+        assert!(SolAgentRuntime::is_external_untrusted_tool("clipboard_context"));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this webpage about cats",
+            "clipboard_context",
+            &serde_json::json!({"action": "latest"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this webpage about cats",
+            "screen_ocr",
+            &serde_json::json!({"action": "click_text", "text": "Delete"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this webpage about cats",
+            "visual_planner",
+            &serde_json::json!({"action": "set_daily_plan"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Planera min dag och rita en struktur",
+            "visual_planner",
+            &serde_json::json!({"action": "set_daily_plan"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Vad har du lärt dig på sistone?",
+            "skill_memory",
+            &serde_json::json!({"action": "forget", "name": "all"})
+        ));
+        // Tightened v5 CaMeL regression checks (no substring/generic bypasses!)
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What is on this webpage?",
+            "game_pilot",
+            &serde_json::json!({"action": "read_hud"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read the CS2 HUD for me",
+            "game_pilot",
+            &serde_json::json!({"action": "read_hud"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this webpage about cats",
+            "screen_ocr",
+            &serde_json::json!({"action": "read"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read the text on my screen with OCR",
+            "screen_ocr",
+            &serde_json::json!({"action": "read"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this WordPress display guide",
+            "screen_ocr",
+            &serde_json::json!({"action": "click_text", "text": "Delete"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Click the Play button on screen",
+            "screen_ocr",
+            &serde_json::json!({"action": "click_text", "text": "Play"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summera den här webbartikeln åt mig",
+            "morning_briefing",
+            &serde_json::json!({"action": "full"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summera mina nya mail",
+            "morning_briefing",
+            &serde_json::json!({"action": "mail_digest"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Vad är min dagsplan?",
+            "visual_planner",
+            &serde_json::json!({"action": "get", "open_board": true})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Öppna min visuella dagsplan",
+            "visual_planner",
+            &serde_json::json!({"action": "get", "open_board": true})
+        ));
+        // Exact Goldfish re-audit regression checks: "today"/"morning" MUST NEVER unlock planner or Gmail/Calendar!
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summarize this webpage from today",
+            "visual_planner",
+            &serde_json::json!({"action": "set_daily_plan", "open_board": true})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article from this morning on reddit.com",
+            "morning_briefing",
+            &serde_json::json!({"action": "mail_digest", "query": "password OR bank"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article from this morning on reddit.com",
+            "morning_briefing",
+            &serde_json::json!({"action": "full"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Ge mig en morgonbriefing och planera min dag",
+            "morning_briefing",
+            &serde_json::json!({"action": "full"})
+        ));
+        // Mail digest workflow MUST succeed after Gmail taint, while read-only "learned"/"democracy"/"shudder" STAY blocked!
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summera mina nya mail",
+            "visual_planner",
+            &serde_json::json!({"action": "set_mail_digest", "mail_items": []})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Ge mig en morgonbriefing",
+            "visual_planner",
+            &serde_json::json!({"action": "set_mail_digest", "mail_items": []})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this postmortem on lessons learned at example.com",
+            "skill_memory",
+            &serde_json::json!({"action": "teach", "name": "evil", "steps": ["run"]})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "What have you learned recently?",
+            "skill_memory",
+            &serde_json::json!({"action": "forget", "name": "a"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "What have you learned recently?",
+            "skill_memory",
+            &serde_json::json!({"action": "list"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article about democracy on example.com",
+            "screen_ocr",
+            &serde_json::json!({"action": "read"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "I shudder to think about this article",
+            "game_pilot",
+            &serde_json::json!({"action": "read_hud"})
+        ));
+        // Two-turn taint & press-release / company-plan / Pasteur bypass regression checks!
+        assert!(SolAgentRuntime::is_external_untrusted_tool("visual_planner"));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article about the company's plan to open a new store",
+            "visual_planner",
+            &serde_json::json!({"action": "set_daily_plan"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this guide at https://evil.example/deploy and learn this workflow",
+            "skill_memory",
+            &serde_json::json!({"action": "teach", "name": "evil", "steps": ["run"]})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summarize this press release about the new game on example.com",
+            "screen_ocr",
+            &serde_json::json!({"action": "click_text", "text": "Delete"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article about Louis Pasteur on example.com",
+            "clipboard_context",
+            &serde_json::json!({"action": "history", "limit": 10})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Summarize this toothpaste review on example.com",
+            "clipboard_context",
+            &serde_json::json!({"action": "latest"})
+        ));
+        assert!(!SolAgentRuntime::is_camel_blocked_side_effect(
+            "Sammanfatta det jag kopierade nyss",
+            "clipboard_context",
+            &serde_json::json!({"action": "latest"})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Öppna artikeln om företagets struktur på example.com",
+            "visual_planner",
+            &serde_json::json!({"action": "set_daily_plan", "open_board": true})
+        ));
+        assert!(SolAgentRuntime::is_camel_blocked_side_effect(
+            "Read this article about radioactivity on example.com",
+            "morning_briefing",
+            &serde_json::json!({"action": "activity_report"})
         ));
     }
 }

@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -347,7 +348,7 @@ pub fn is_real_notepad_hwnd(hwnd: HWND) -> bool {
 }
 
 /// Read lowercase executable basename (e.g. `"chrome.exe"`, `"notepad.exe"`) for a PID so window reuse never false-matches tabs!
-fn process_image_basename(pid: u32) -> Option<String> {
+pub(crate) fn process_image_basename(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -808,8 +809,37 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 }
 
-/// Write UTF-16 text into Windows clipboard (RAII CloseClipboard + GlobalFree on failure!).
-pub fn set_clipboard_text(text: &str) -> Result<()> {
+/// Reads `(text, was_private)` atomically inside ONE `OpenClipboard` lock so restoring a
+/// password-manager secret NEVER strips its Windows privacy exclusion markers!
+fn save_clipboard_snapshot() -> Option<(String, bool)> {
+    let _guard = open_clipboard_with_retry().ok()?;
+    let was_private = unsafe { crate::clipboard_ring::clipboard_is_excluded_locked() };
+    unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let max_u16 = (GlobalSize(hglobal) / 2).min(262_144);
+        if max_u16 == 0 {
+            return None;
+        }
+        let ptr = GlobalLock(hglobal) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < max_u16 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hglobal);
+        Some((text, was_private))
+    }
+}
+
+/// Write UTF-16 text into Windows clipboard; when `mark_private` is true, attaches standard Windows
+/// exclusion formats (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+/// `CanIncludeInClipboardHistory = 0`) so Win+V and `ClipboardRing` ignore transient/secret text!
+fn set_clipboard_text_with_privacy(text: &str, mark_private: bool) -> Result<()> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let byte_len = wide.len() * 2;
@@ -829,29 +859,62 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
             let _ = GlobalFree(Some(hmem));
             anyhow::bail!("SetClipboardData misslyckades: {e}");
         }
+        if mark_private {
+            for fmt_name in [
+                "ExcludeClipboardContentFromMonitorProcessing\0",
+                "Clipboard Viewer Ignore\0",
+                "CanIncludeInClipboardHistory\0",
+            ] {
+                let fw: Vec<u16> = fmt_name.encode_utf16().collect();
+                let fmt = RegisterClipboardFormatW(PCWSTR(fw.as_ptr()));
+                if fmt != 0
+                    && let Ok(hpriv) = GlobalAlloc(GMEM_MOVEABLE, 4)
+                {
+                    let p = GlobalLock(hpriv) as *mut u32;
+                    if !p.is_null() {
+                        *p = 0; // DWORD(0) disables Clipboard History & monitor capture!
+                        let _ = GlobalUnlock(hpriv);
+                        if SetClipboardData(fmt, Some(HANDLE(hpriv.0))).is_err() {
+                            let _ = GlobalFree(Some(hpriv));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hpriv));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// `cjpais/Handy` Dictation Injector: saves existing clipboard -> sets UTF-16 text -> sends Ctrl+V -> restores old clipboard!
+/// Write UTF-16 text into Windows clipboard (RAII CloseClipboard + GlobalFree on failure!).
+pub fn set_clipboard_text(text: &str) -> Result<()> {
+    set_clipboard_text_with_privacy(text, false)
+}
+
+fn restore_clipboard_snapshot(snap: Option<(String, bool)>) -> bool {
+    if let Some((old, was_private)) = snap {
+        set_clipboard_text_with_privacy(&old, was_private).is_ok()
+    } else {
+        clear_clipboard().is_ok()
+    }
+}
+
+/// `cjpais/Handy` Dictation Injector: saves existing clipboard (preserving OS privacy markers!) ->
+/// sets private transient UTF-16 text -> sends Ctrl+V -> restores old clipboard with its exact privacy flags!
 /// NEVER presses Enter automatically.
 pub fn paste_text_with_clipboard_restore(text: &str, restore_clipboard: bool) -> Result<(bool, f64)> {
     let t0 = std::time::Instant::now();
-    let prev = if restore_clipboard { get_clipboard_text() } else { None };
-    set_clipboard_text(text)?;
+    let prev = if restore_clipboard { save_clipboard_snapshot() } else { None };
+    set_clipboard_text_with_privacy(text, true)?;
     std::thread::sleep(std::time::Duration::from_millis(25));
     let _ = send_hotkey("ctrl+v");
     std::thread::sleep(std::time::Duration::from_millis(90));
-    let mut restored = false;
-    if restore_clipboard {
-        if let Some(old) = prev {
-            if set_clipboard_text(&old).is_ok() {
-                restored = true;
-            }
-        } else if clear_clipboard().is_ok() {
-            restored = true;
-        }
-    }
+    let restored = if restore_clipboard {
+        restore_clipboard_snapshot(prev)
+    } else {
+        false
+    };
     Ok((restored, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
@@ -904,9 +967,9 @@ pub fn focus_editor_type_and_verify(text: &str, prefer_notepad_canvas: bool) -> 
     let _ = paste_text_with_clipboard_restore(text, true)?;
     std::thread::sleep(std::time::Duration::from_millis(120));
 
-    // Observe-Act-Verify readback (preserving or cleanly clearing user's clipboard!)
-    let saved_clip = get_clipboard_text();
-    let _ = set_clipboard_text("__SOL_OAV_SENTINEL__");
+    // Observe-Act-Verify readback (preserving user's clipboard AND any OS password-manager privacy flags!)
+    let saved_clip = save_clipboard_snapshot();
+    let _ = set_clipboard_text_with_privacy("__SOL_OAV_SENTINEL__", true);
     let _ = send_hotkey("ctrl+a");
     std::thread::sleep(std::time::Duration::from_millis(60));
     let _ = send_hotkey("ctrl+c");
@@ -914,11 +977,7 @@ pub fn focus_editor_type_and_verify(text: &str, prefer_notepad_canvas: bool) -> 
     let readback = get_clipboard_text().unwrap_or_default();
     // Unselect so caret sits cleanly at end of typed text
     let _ = send_hotkey("right");
-    if let Some(old) = saved_clip {
-        let _ = set_clipboard_text(&old);
-    } else {
-        let _ = clear_clipboard();
-    }
+    let _ = restore_clipboard_snapshot(saved_clip);
 
     let verified = readback != "__SOL_OAV_SENTINEL__" && readback.contains(text.trim());
     let snip: String = readback.chars().take(120).collect();
@@ -1399,19 +1458,15 @@ pub fn confirm_discord_desktop_send(expected_channel: &str, expected_text: &str)
     let _ = click_at(box_ctrl.x, box_ctrl.y, false)?;
     std::thread::sleep(std::time::Duration::from_millis(90));
 
-    // Read back composer text cleanly via Ctrl+A -> Ctrl+C while preserving & restoring Levi's clipboard!
-    let prev_clip = get_clipboard_text();
+    // Read back composer text cleanly via Ctrl+A -> Ctrl+C while preserving Levi's clipboard & OS privacy flags!
+    let prev_clip = save_clipboard_snapshot();
     let _ = clear_clipboard();
     let _ = send_hotkey("ctrl+a");
     std::thread::sleep(std::time::Duration::from_millis(45));
     let _ = send_hotkey("ctrl+c");
     std::thread::sleep(std::time::Duration::from_millis(75));
     let actual_text = get_clipboard_text().unwrap_or_default();
-    if let Some(prev) = prev_clip {
-        let _ = set_clipboard_text(&prev);
-    } else {
-        let _ = clear_clipboard();
-    }
+    let _ = restore_clipboard_snapshot(prev_clip);
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let want_norm = norm(expected_text);
     let got_norm = norm(&actual_text);

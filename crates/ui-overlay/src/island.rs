@@ -31,6 +31,16 @@ const PILL_H: f32 = 48.0;
 const EXPANDED_W: f32 = 432.0;
 const EXPANDED_H_COMPACT: f32 = 268.0;
 const EXPANDED_H_MIXER: f32 = 408.0;
+const EXPANDED_H_PLAN: f32 = 432.0;
+
+#[derive(Debug, Clone, Default)]
+struct PlanMiniItem {
+    id: String,
+    time: String,
+    title: String,
+    priority: String,
+    status: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SavedUiLayout {
@@ -75,6 +85,13 @@ struct LiveUiSnapshot {
     ptt_active: bool,
     recording_shortcut: bool,
     shortcut_count: usize,
+    focus_input_seq: u64,
+    plan_headline: String,
+    plan_done: usize,
+    plan_total: usize,
+    focus_task: String,
+    focus_remaining_secs: u64,
+    plan_items: Vec<PlanMiniItem>,
 }
 
 impl Default for LiveUiSnapshot {
@@ -105,6 +122,13 @@ impl Default for LiveUiSnapshot {
             ptt_active: false,
             recording_shortcut: false,
             shortcut_count: 0,
+            focus_input_seq: 0,
+            plan_headline: String::new(),
+            plan_done: 0,
+            plan_total: 0,
+            focus_task: String::new(),
+            focus_remaining_secs: 0,
+            plan_items: Vec::new(),
         }
     }
 }
@@ -184,6 +208,7 @@ pub struct SolDynamicIslandApp {
     expanded: bool,
     user_collapsed: bool,
     show_mixer: bool,
+    show_plan: bool,
     input_draft: String,
     last_seen_reply: String,
     stealth_applied: bool,
@@ -196,6 +221,9 @@ pub struct SolDynamicIslandApp {
     last_sent_size: [f32; 2],
     right_anchored: bool,
     last_move_seq: u64,
+    last_focus_seq: u64,
+    focus_seq_synced: bool,
+    pending_focus_input: bool,
     drag: WinDragTracker,
 }
 
@@ -215,9 +243,12 @@ impl SolDynamicIslandApp {
 
         let live_sync = Arc::new(Mutex::new(LiveUiSnapshot::default()));
         let sync_bg = live_sync.clone();
+        let ws_bg = workspace_root.clone();
         std::thread::spawn(move || {
+            let mut fetched_plan_ver: u64 = u64::MAX;
             loop {
                 let mut is_active = false;
+                let mut need_plan_fetch_ver: Option<u64> = None;
                 if let Ok(mut stream) = TcpStream::connect_timeout(
                     &"127.0.0.1:8080".parse().unwrap(),
                     Duration::from_millis(120),
@@ -304,11 +335,70 @@ impl SolDynamicIslandApp {
                             g.ptt_active = v["ptt_active"].as_bool().unwrap_or(false);
                             g.recording_shortcut = v["recording_shortcut"].as_bool().unwrap_or(false);
                             g.shortcut_count = v["shortcut_count"].as_u64().unwrap_or(0) as usize;
+                            if let Some(fs) = v["focus_input_seq"].as_u64() {
+                                g.focus_input_seq = fs;
+                            }
+                            if let Some(pl) = v.get("plan").filter(|p| p.is_object()) {
+                                g.plan_done = pl["done"].as_u64().unwrap_or(0) as usize;
+                                g.plan_total = pl["total"].as_u64().unwrap_or(0) as usize;
+                                g.focus_remaining_secs = pl["focus_remaining_secs"].as_u64().unwrap_or(0);
+                                let ver = pl["version"].as_u64().unwrap_or(0);
+                                if ver != fetched_plan_ver {
+                                    need_plan_fetch_ver = Some(ver);
+                                }
+                            }
                             is_active = g.streaming || g.duplex_active || g.ptt_active || g.recording_shortcut || !matches!(g.state, UiPillState::Idle);
                         }
                     }
                 } else if let Ok(mut g) = sync_bg.lock() {
                     g.daemon_online = false;
+                    // Force fresh PIN-authenticated `/api/plan` sync when daemon reconnects after restart!
+                    fetched_plan_ver = u64::MAX;
+                }
+                // Fetch private plan titles ONLY over PIN-authenticated `GET /api/plan` when plan version changes!
+                if let Some(ver) = need_plan_fetch_ver
+                    && let Some(pin) = read_local_pin(&ws_bg)
+                    && let Ok(mut stream) = TcpStream::connect_timeout(
+                        &"127.0.0.1:8080".parse().unwrap(),
+                        Duration::from_millis(160),
+                    )
+                {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let req = format!(
+                        "GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Sol-Pin: {pin}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(req.as_bytes()).is_ok() {
+                        let mut raw = String::new();
+                        let _ = stream.read_to_string(&mut raw);
+                        if let Some(idx) = raw.find("\r\n\r\n")
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[idx + 4..])
+                            && let Some(pl) = v.get("plan").filter(|p| p.is_object())
+                            && let Ok(mut g) = sync_bg.lock()
+                        {
+                            fetched_plan_ver = ver;
+                            g.plan_headline = pl["headline"].as_str().unwrap_or("").to_string();
+                            g.focus_task = pl["focus_timer"]["task_title"].as_str().unwrap_or("").to_string();
+                            g.plan_items = pl["blocks"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .take(8)
+                                        .map(|it| PlanMiniItem {
+                                            id: it["id"].as_str().unwrap_or("").to_string(),
+                                            time: format!(
+                                                "{}-{}",
+                                                it["start_hhmm"].as_str().unwrap_or(""),
+                                                it["end_hhmm"].as_str().unwrap_or("")
+                                            ),
+                                            title: it["title"].as_str().unwrap_or("").to_string(),
+                                            priority: it["priority"].as_str().unwrap_or("P2").to_string(),
+                                            status: it["status"].as_str().unwrap_or("todo").to_string(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(if is_active { 55 } else { 180 }));
             }
@@ -324,6 +414,7 @@ impl SolDynamicIslandApp {
             expanded: true,
             user_collapsed: false,
             show_mixer: false,
+            show_plan: false,
             input_draft: String::new(),
             last_seen_reply: String::new(),
             stealth_applied: false,
@@ -336,6 +427,9 @@ impl SolDynamicIslandApp {
             last_sent_size: [EXPANDED_W, EXPANDED_H_COMPACT],
             right_anchored: false,
             last_move_seq: 0,
+            last_focus_seq: 0,
+            focus_seq_synced: false,
+            pending_focus_input: false,
             drag: WinDragTracker::default(),
         }
     }
@@ -424,6 +518,8 @@ impl SolDynamicIslandApp {
         let w = if self.expanded { EXPANDED_W } else { PILL_W };
         let h = if !self.expanded {
             PILL_H
+        } else if self.show_plan {
+            EXPANDED_H_PLAN
         } else if self.show_mixer {
             EXPANDED_H_MIXER
         } else if self.active_annotation().is_some() {
@@ -673,6 +769,28 @@ impl eframe::App for SolDynamicIslandApp {
                 move_window_px(hwnd, tp[0], tp[1]);
             }
             self.save_layout_now();
+        }
+        // Global `Alt+Space` quick-focus trigger (handles late `sol ui` launch AND daemon restarts cleanly!)
+        if !self.snap.daemon_online {
+            self.focus_seq_synced = false;
+        } else if !self.focus_seq_synced {
+            self.last_focus_seq = self.snap.focus_input_seq;
+            self.focus_seq_synced = true;
+        } else {
+            if self.snap.focus_input_seq < self.last_focus_seq {
+                // Daemon restarted quickly between polls -> reset baseline to 0!
+                self.last_focus_seq = 0;
+            }
+            if self.snap.focus_input_seq > self.last_focus_seq {
+                self.last_focus_seq = self.snap.focus_input_seq;
+                if !self.expanded {
+                    self.set_expanded(&ctx, true, true, ppp);
+                }
+                let hwnd = self.ensure_hwnd();
+                crate::force_foreground_hwnd(hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.pending_focus_input = true;
+            }
         }
 
         // Step active 1:1 Win32 hardware drag
@@ -975,6 +1093,15 @@ impl eframe::App for SolDynamicIslandApp {
                                         .margin(egui::Margin::symmetric(10, 7)),
                                 );
                                 over_control |= edit.hovered() || edit.is_pointer_button_down_on();
+                                if self.pending_focus_input {
+                                    edit.request_focus();
+                                    self.pending_focus_input = false;
+                                }
+                                if (edit.has_focus() || edit.lost_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    want_collapse = true;
+                                }
                                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                     self.submit_input();
                                 }
@@ -1057,6 +1184,36 @@ impl eframe::App for SolDynamicIslandApp {
                                     over_control |= mix_btn.hovered() || mix_btn.is_pointer_button_down_on();
                                     if mix_btn.clicked() {
                                         self.show_mixer = !self.show_mixer;
+                                        if self.show_mixer {
+                                            self.show_plan = false;
+                                        }
+                                    }
+
+                                    // Visual Daily Plan Drawer toggle button (`Plan` / `Plan 2/5`)
+                                    let plan_lbl = if self.snap.plan_total > 0 {
+                                        format!("Plan {}/{}", self.snap.plan_done, self.snap.plan_total)
+                                    } else {
+                                        "Plan".into()
+                                    };
+                                    let plan_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(plan_lbl)
+                                                    .color(if self.show_plan { egui::Color32::from_rgb(16, 18, 22) } else { TEXT_SECONDARY })
+                                                    .size(10.0),
+                                            )
+                                            .fill(if self.show_plan { ACCENT_SOLAR } else { BG_CONTROL })
+                                            .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .min_size(egui::vec2(42.0, 19.0)),
+                                        )
+                                        .on_hover_text("Visa visuell dagsplan, framsteg & fokusklocka");
+                                    over_control |= plan_btn.hovered() || plan_btn.is_pointer_button_down_on();
+                                    if plan_btn.clicked() {
+                                        self.show_plan = !self.show_plan;
+                                        if self.show_plan {
+                                            self.show_mixer = false;
+                                        }
                                     }
 
                                     // Teachable Shortcut Recorder button ("Visa Sol -> Spara snabbkommando")
@@ -1122,6 +1279,95 @@ impl eframe::App for SolDynamicIslandApp {
                                     }
                                 });
                             });
+
+                            if self.show_plan {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let title = if self.snap.plan_headline.is_empty() {
+                                        "Dagsplan"
+                                    } else {
+                                        &self.snap.plan_headline
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(title).color(ACCENT_SOLAR).size(11.5).strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let open_btn = ui
+                                            .add(
+                                                egui::Button::new(egui::RichText::new("Board ↗").color(TEXT_PRIMARY).size(10.0))
+                                                    .fill(BG_CONTROL)
+                                                    .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(52.0, 18.0)),
+                                            )
+                                            .on_hover_text("Öppna full interaktiv plantavla & strukturdiagram i Chrome");
+                                        over_control |= open_btn.hovered() || open_btn.is_pointer_button_down_on();
+                                        if open_btn.clicked() {
+                                            post_daemon_json(
+                                                &self.workspace_root,
+                                                "/api/plan",
+                                                serde_json::json!({ "action": "open_board" }),
+                                            );
+                                        }
+                                        if self.snap.focus_remaining_secs > 0 {
+                                            let mm = self.snap.focus_remaining_secs / 60;
+                                            let ss = self.snap.focus_remaining_secs % 60;
+                                            ui.label(
+                                                egui::RichText::new(format!("⏱ {mm:02}:{ss:02}"))
+                                                    .color(ACCENT_WORK)
+                                                    .monospace()
+                                                    .size(10.5),
+                                            );
+                                        }
+                                    });
+                                });
+                                if self.snap.plan_total > 0 {
+                                    let frac = self.snap.plan_done as f32 / self.snap.plan_total.max(1) as f32;
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_height(5.0)
+                                            .fill(ACCENT_WORK),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical().max_height(104.0).show(ui, |ui| {
+                                    if self.snap.plan_items.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("Säg 'Planera min dag' eller 'Summera nya mail' så fylls tidslinjen här.")
+                                                .color(TEXT_MUTED)
+                                                .size(11.0),
+                                        );
+                                    } else {
+                                        for item in self.snap.plan_items.clone() {
+                                            let done = item.status == "done";
+                                            let doing = item.status == "doing";
+                                            let mark = if done { "[✓]" } else if doing { "[▶]" } else { "[ ]" };
+                                            let color = if done { TEXT_MUTED } else if doing { ACCENT_LISTEN } else { TEXT_PRIMARY };
+                                            let row_txt = format!("{mark} {} · {} ({})", item.time, item.title, item.priority);
+                                            let row = ui.add(
+                                                egui::Button::new(egui::RichText::new(row_txt).color(color).size(11.0))
+                                                    .fill(BG_RAISED)
+                                                    .stroke(egui::Stroke::new(1.0, BORDER_HAIRLINE))
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(EXPANDED_W - 44.0, 20.0)),
+                                            );
+                                            over_control |= row.hovered() || row.is_pointer_button_down_on();
+                                            if row.clicked() {
+                                                post_daemon_json(
+                                                    &self.workspace_root,
+                                                    "/api/plan/toggle",
+                                                    serde_json::json!({ "kind": "block", "id": item.id }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            }
 
                             if self.show_mixer {
                                 ui.add_space(6.0);

@@ -1,3 +1,5 @@
+pub mod plan_board;
+
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -83,6 +85,7 @@ fn check_pin(headers: &HeaderMap, expected: &str) -> bool {
 pub fn build_pwa_router(state: Arc<PwaAppState>) -> Router {
     Router::new()
         .route("/", get(serve_pwa_html))
+        .route("/plan", get(serve_plan_board_html))
         .route("/manifest.json", get(serve_manifest))
         .route("/api/health", get(health_handler))
         .route("/api/ui-state", get(ui_state_handler))
@@ -94,6 +97,10 @@ pub fn build_pwa_router(state: Arc<PwaAppState>) -> Router {
         .route("/ws/chrome-bridge", get(chrome_ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn serve_plan_board_html() -> Html<&'static str> {
+    Html(plan_board::PLAN_BOARD_HTML)
 }
 
 async fn health_handler() -> Json<serde_json::Value> {

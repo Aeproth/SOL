@@ -42,6 +42,9 @@ pub enum InstantCommand {
     ShortcutRecord { start: bool },
     SaveShortcut { name: String },
     LaunchSteamGame { game: String },
+    OpenVisualPlanBoard,
+    StartFocusTimer { task: String, minutes: u64 },
+    StopFocusTimer,
 }
 
 /// UTF-8-safe case-insensitive span search returning exact char-boundary `(start, end)` byte offsets in `haystack`.
@@ -492,6 +495,53 @@ pub fn match_instant_command(input: &str) -> Option<InstantCommand> {
         }
     }
 
+    // Focus / Pomodoro Timer instant control (<1 ms; requires explicit start/stop verb so "Planera min dag med 3 fokuspass" is NEVER hijacked!)
+    if !is_question && word_count <= 12 {
+        if low.contains("stoppa fokus")
+            || low.contains("avsluta fokus")
+            || low.contains("avbryt fokus")
+            || low.contains("stoppa timern")
+            || low.contains("stop focus")
+            || low.contains("cancel focus")
+            || low.contains("stop timer")
+        {
+            return Some(InstantCommand::StopFocusTimer);
+        }
+        let has_focus_noun = low.contains("fokuspass")
+            || low.contains("pomodoro")
+            || low.contains("focus timer")
+            || low.contains("focus session");
+        let has_start_verb = ["starta", "kör ", "sätt ", "start ", "begin ", "set "]
+            .iter()
+            .any(|v| low.contains(v));
+        let is_planning = low.contains("planera") || low.contains("plan ") || low.contains("dagsplan");
+        if has_focus_noun && has_start_verb && !is_planning {
+            let mins = low
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|s| s.parse::<u64>().ok())
+                .find(|&n| (1..=180).contains(&n))
+                .unwrap_or(25);
+            return Some(InstantCommand::StartFocusTimer {
+                task: "Djupfokus".into(),
+                minutes: mins,
+            });
+        }
+    }
+
+    // Visual Plan Board instant open (<1 ms — ONLY for pure "open/show board", passes "planera min dag" to LLM!)
+    if !is_question
+        && word_count <= 7
+        && (low == "visa min plan"
+            || low == "öppna min plan"
+            || low == "öppna dagsplanen"
+            || low == "visa dagsplanen"
+            || low == "öppna plantavlan"
+            || low == "open plan board"
+            || low == "show my plan")
+    {
+        return Some(InstantCommand::OpenVisualPlanBoard);
+    }
+
     // Teachable Shortcuts / Demonstration Recorder ("Börja spela in snabbkommando" / "Spara detta som ett snabbkommando <namn>")
     if !is_question {
         if word_count <= 9
@@ -823,6 +873,30 @@ mod tests {
         assert_eq!(
             match_instant_command("avbryt inspelning av snabbkommando"),
             Some(InstantCommand::ShortcutRecord { start: false })
+        );
+        assert_eq!(
+            match_instant_command("öppna dagsplanen"),
+            Some(InstantCommand::OpenVisualPlanBoard)
+        );
+        assert_eq!(
+            match_instant_command("Planera min dag och summera nya mail"),
+            None
+        );
+        assert_eq!(
+            match_instant_command("Starta ett 25 minuters fokuspass"),
+            Some(InstantCommand::StartFocusTimer { task: "Djupfokus".into(), minutes: 25 })
+        );
+        assert_eq!(
+            match_instant_command("stoppa fokuspasset"),
+            Some(InstantCommand::StopFocusTimer)
+        );
+        assert_eq!(
+            match_instant_command("Avbryt fokuspasset"),
+            Some(InstantCommand::StopFocusTimer)
+        );
+        assert_eq!(
+            match_instant_command("Planera min dag med 3 fokuspass"),
+            None
         );
     }
 }

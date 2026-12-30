@@ -550,6 +550,77 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Real Win32 `RegisterHotKey` global quick-bar trigger (`Alt+Space`, fallback `Ctrl+Alt+K`)
+            // Swallows keystroke cleanly so the active window's System Menu NEVER pops open!
+            {
+                let pal_agent = agent.clone();
+                std::thread::spawn(move || {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+                        MOD_NOREPEAT, VK_SPACE,
+                    };
+                    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+                    unsafe {
+                        let registered = if RegisterHotKey(
+                            None,
+                            1,
+                            HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
+                            VK_SPACE.0 as u32,
+                        )
+                        .is_ok()
+                        {
+                            println!("[hotkey] Snabbkommando registrerat (Win32 RegisterHotKey): Alt+Space -> fokusera Sol");
+                            true
+                        } else if RegisterHotKey(
+                            None,
+                            1,
+                            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+                            b'K' as u32,
+                        )
+                        .is_ok()
+                        {
+                            println!("[hotkey] Alt+Space upptaget — använder Ctrl+Alt+K -> fokusera Sol");
+                            true
+                        } else {
+                            false
+                        };
+                        if !registered {
+                            return;
+                        }
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                            if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
+                                pal_agent.focus_input_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                pal_agent.sync_linger_ui_state(None);
+                            }
+                        }
+                        let _ = UnregisterHotKey(None, 1);
+                    }
+                });
+            }
+
+            // Spawn 15s local-only Dayflow Activity + RAM ClipboardRing + Focus Timer UI ticker (0 cloud, 0 VRAM!)
+            {
+                let df_agent = agent.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        let df = df_agent.dayflow.clone();
+                        let cr = df_agent.clipboard_ring.clone();
+                        // Acquire desktop input lane non-blockingly so ClipboardRing NEVER contends with Handy/Notepad/Discord paste!
+                        let lane_opt = df_agent.desktop_input_lane.clone().try_lock_owned().ok();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            df.sample_active_window(15);
+                            if let Some(_lane_guard) = lane_opt {
+                                cr.poll_once();
+                            }
+                        })
+                        .await;
+                        df_agent.sync_linger_ui_state(None);
+                    }
+                });
+            }
+
             // Spawn Skydive Live Screen Frame Streaming loop (`input.video.append` on BOTH gemini-live-1 & gemini-live-duplex-1!)
             // Fail-closed privacy guard (blocks on password manager, password field, OR UIA timeout/error),
             // re-checks Air-Gap right before send, sets Duplex CaMeL taint BEFORE send, and writes off Tokio threads!
@@ -710,6 +781,9 @@ async fn main() -> Result<()> {
                             | cognitive_router::InstantCommand::ShortcutRecord { .. }
                             | cognitive_router::InstantCommand::SaveShortcut { .. }
                             | cognitive_router::InstantCommand::LaunchSteamGame { .. }
+                            | cognitive_router::InstantCommand::OpenVisualPlanBoard
+                            | cognitive_router::InstantCommand::StartFocusTimer { .. }
+                            | cognitive_router::InstantCommand::StopFocusTimer
                     )
                 );
                 if agent.duplex.is_active() && agent.duplex_disallowed_by_air_gap() {
@@ -782,7 +856,9 @@ async fn main() -> Result<()> {
                     return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
                 }
                 let text = req.text;
-                match tokio::task::spawn_blocking(move || agent.execute_handy_dictation(&text)).await {
+                let _lane = agent.desktop_input_lane.lock().await;
+                let agent_bg = agent.clone();
+                match tokio::task::spawn_blocking(move || agent_bg.execute_handy_dictation(&text)).await {
                     Ok(Ok(out)) => {
                         println!(
                             "[LATENCY] handy_dictate | pasted={} | clipboard_restored={} | elapsed={:.1}ms | text='{}'",
@@ -1132,6 +1208,91 @@ async fn main() -> Result<()> {
                 let ok = !rec.result.starts_with("Verktygsfel");
                 Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms })).into_response()
             }
+            async fn plan_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let (date, total_seconds, categories) = agent.dayflow.stats();
+                Json(serde_json::json!({
+                    "ok": true,
+                    "plan": agent.planner.get(),
+                    "activity": {
+                        "date": date,
+                        "total_seconds": total_seconds,
+                        "categories": categories,
+                    }
+                }))
+                .into_response()
+            }
+            async fn plan_post_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let rec = agent.execute_tool_with_ui("visual_planner", &body, false).await;
+                let ok = !rec.result.starts_with("Verktygsfel");
+                Json(serde_json::json!({ "ok": ok, "result": rec.result, "ms": rec.elapsed_ms, "plan": agent.planner.get() })).into_response()
+            }
+            async fn plan_toggle_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let kind = body["kind"].as_str().unwrap_or("block");
+                let id = body["id"].as_str().unwrap_or("");
+                let st = body["status"].as_str();
+                let res = if kind == "node" {
+                    agent.planner.toggle_node_status(id, st)
+                } else {
+                    agent.planner.set_block_status(id, st)
+                };
+                agent.sync_linger_ui_state(None);
+                match res {
+                    Ok(Some(plan)) => Json(serde_json::json!({ "ok": true, "plan": plan })).into_response(),
+                    Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "ok": false, "error": "Item not found" }))).into_response(),
+                    Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "ok": false, "error": e.to_string() }))).into_response(),
+                }
+            }
+            async fn plan_exchange_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                Json(body): Json<serde_json::Value>,
+            ) -> impl IntoResponse {
+                let code = body["code"].as_str().unwrap_or("");
+                if agent.redeem_board_exchange_code(code) {
+                    Json(serde_json::json!({ "ok": true, "pin": pin })).into_response()
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "ok": false, "error": "Invalid or expired code" }))).into_response()
+                }
+            }
+            async fn skills_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let (skills, lessons) = agent.skills.list_all();
+                Json(serde_json::json!({ "ok": true, "skills": skills, "lessons": lessons })).into_response()
+            }
+            async fn activity_get_handler(
+                AxumState((agent, pin)): AxumState<(Arc<SolAgentRuntime>, String)>,
+                headers: HeaderMap,
+            ) -> impl IntoResponse {
+                if !check_pin(&headers, &pin) {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid X-Sol-Pin"}))).into_response();
+                }
+                let (date, total_seconds, categories) = agent.dayflow.stats();
+                Json(serde_json::json!({ "ok": true, "date": date, "total_seconds": total_seconds, "categories": categories })).into_response()
+            }
 
             let app = build_pwa_router(state).merge(
                 axum::Router::new()
@@ -1149,6 +1310,11 @@ async fn main() -> Result<()> {
                     .route("/api/duplex", axum::routing::get(duplex_get_handler))
                     .route("/api/ptt", post(ptt_post_handler))
                     .route("/api/shortcuts", axum::routing::get(shortcuts_get_handler).post(shortcuts_post_handler))
+                    .route("/api/plan", axum::routing::get(plan_get_handler).post(plan_post_handler))
+                    .route("/api/plan/toggle", post(plan_toggle_handler))
+                    .route("/api/plan/exchange", post(plan_exchange_handler))
+                    .route("/api/skills", axum::routing::get(skills_get_handler))
+                    .route("/api/activity", axum::routing::get(activity_get_handler))
                     .with_state((agent, pin)),
             );
             let listener = tokio::net::TcpListener::bind(&cfg.integrations.pwa_bind).await?;
@@ -1494,6 +1660,7 @@ fn run_live_voice_loop(
                         let raw = parsed["text"].as_str().unwrap_or("").trim();
                         let clean_raw = speech_gate::filter_whisper_hallucination(raw);
                         if !clean_raw.is_empty() {
+                            let _lane = rt.block_on(agent.desktop_input_lane.lock());
                             match agent.execute_handy_dictation(&clean_raw) {
                                 Ok(o) => println!(
                                     "[handy-dictate] (lang={dict_lang}, {:.0}ms STT + {:.0}ms paste, clip_restored={}): \"{}\"",
